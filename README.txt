@@ -29,10 +29,6 @@ TRUCK REPORT
 - Menu > Truck Report. Truck number chunein: us gaadi mein lade saare LR dikhenge. PDF, Excel aur Print teeno hain.
 - Driver ko deni ho to "Bhada / amount" ka tick hata dein.
 
-BRANCH LIST
-- Menu > Branch List. Sirf LR No. aur Truck No. bharkar "List mein jodein" dabayein. List apne aap save hoti hai.
-- PDF save, Print, ya WhatsApp se branch ko bhejein. Branch ka naam aur mobile Company Details se aate hain.
-
 BAAKI
 - Saved LR / Saved Bills: list mein line par click karein, phir Edit, PDF ya Print.
 - Bill: ek ya kai LR ka ek bill. "GST (RCM 5%)" chunein to tax table chhapti hai (total mein nahi judta), "Non GST" mein tax nahi chhapta.
