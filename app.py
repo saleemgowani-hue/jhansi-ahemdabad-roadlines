@@ -3921,6 +3921,255 @@ def truck_page():
     with st.expander("👁️ Report ka preview"):
         st.image(pdf_to_png(pdf), use_container_width=True)
 
+# ---------- WhatsApp par PDF bina API key ----------
+WA_HTML = """
+<style>
+ body{margin:0;font-family:"Source Sans Pro",system-ui,sans-serif}
+ button{width:100%;min-height:42px;border-radius:8px;border:1px solid #1da851;background:#fff;color:#128c4a;font-size:15px;font-weight:600;cursor:pointer;margin:0 0 6px;padding:6px 8px}
+ button.g{background:#1fa855;color:#fff}
+ button:disabled{opacity:.55}
+ p{margin:4px 2px;font-size:13px;line-height:1.35;color:#777}
+</style>
+<div id="box"></div><p id="info" role="status"></p>
+<script>
+const B64="__B64__", NAME=__NAME__, MSG=__MSG__, NUMS=__NUMS__;
+const box=document.getElementById("box"), info=document.getElementById("info");
+const bin=atob(B64), arr=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i);
+const file=new File([arr], NAME, {type:"application/pdf"});
+const mobile=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && /Macintosh/.test(navigator.userAgent));
+const NV=[navigator]; try{ if(window.parent!==window) NV.push(window.parent.navigator); }catch(e){}
+function ok(n){ try{ return !!(n.canShare && n.canShare({files:[file]})); }catch(e){ return false; } }
+const SH=NV.filter(ok), can=SH.length>0;
+function btn(text, cls, fn){ const b=document.createElement("button"); b.textContent=text; if(cls) b.className=cls; b.onclick=()=>fn(b); box.appendChild(b); return b; }
+function save(){ const a=document.createElement("a"); a.href=URL.createObjectURL(file); a.download=NAME; document.body.appendChild(a); a.click(); a.remove(); }
+function chat(n){ window.open("https://wa.me/"+n+"?text="+encodeURIComponent(MSG), "_blank"); }
+async function share(b){
+  b.disabled=true;
+  let err=null;
+  for(const n of SH){ try{ await n.share({files:[file], text:MSG}); err=null; break; }catch(e){ err=e; if(e.name==="AbortError") break; } }
+  if(!err) info.textContent="PDF WhatsApp ko de di gayi.";
+  else if(err.name==="AbortError") info.textContent="Bhejna rok diya gaya. Dobara bhejne ke liye hara button dabayein.";
+  else { save(); info.textContent="Is browser ne seedha bhejna roka. PDF download ho gayi - WhatsApp mein 📎 > Document se laga dein."; }
+  b.disabled=false;
+}
+if(mobile && can){
+  btn("📲 PDF WhatsApp par bhejein","g",share);
+  NUMS.forEach(n=>btn("💬 "+n[0]+" "+n[1].slice(-10)+" - sirf message","",()=>chat(n[1])));
+  info.textContent="Hara button dabayein > WhatsApp chunein > party chunein > Send. PDF saath mein jaati hai.";
+}else{
+  (NUMS.length?NUMS:[["Chat WhatsApp mein chunein",""]]).forEach(n=>btn("🟢 "+n[0]+" "+n[1].slice(-10)+" - PDF + WhatsApp","g",()=>{
+    save(); setTimeout(()=>chat(n[1]),400);
+    info.textContent="PDF download ho gayi aur WhatsApp chat khul gayi. Download hui PDF ko pakadkar chat mein chhod dein (ya 📎 > Document), phir Send.";
+  }));
+  if(can) btn("📤 Share (Windows / Mac ka share menu)","",share);
+  info.textContent=mobile?"Phone se PDF seedha bhejne ke liye software ko online (https) link se kholein. Yahan PDF download hogi aur chat khulegi, phir 📎 > Document se PDF lagayein.":"Button dabate hi PDF download hogi aur us number ki WhatsApp chat khulegi. PDF ko chat mein chhod kar Send karein.";
+}
+</script>"""
+
+def _is_local_windows():
+    """Software isi Windows laptop par chal raha hai (doosre phone/laptop se nahi khola)?"""
+    try:
+        host = str(st.context.headers.get("Host", "")).split(":")[0].lower()
+    except Exception:
+        return False
+    return os.name == "nt" and host in ("localhost", "127.0.0.1")
+
+def wa_local(pdf, fname, phone, msg, key):
+    """Laptop: PDF ko file ki tarah copy karo aur WhatsApp mein usi number ki chat kholo. Bas Ctrl+V aur Enter."""
+    import subprocess, webbrowser
+    from urllib.parse import quote
+    ss = st.session_state
+    try:
+        folder = os.path.join(os.path.dirname(DB), "PDF_Files"); os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, fname)
+        with open(path, "wb") as f:
+            f.write(pdf)
+        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", "Set-Clipboard -LiteralPath $env:LR_PDF"],
+                           env=dict(os.environ, LR_PDF=path), capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            raise RuntimeError((r.stderr or "clipboard").strip()[:200])
+        q = (f"phone={phone}&" if phone else "") + "text=" + quote(msg)
+        try:
+            os.startfile("whatsapp://send?" + q)
+        except OSError:   # WhatsApp Desktop nahi hai -> WhatsApp Web
+            webbrowser.open("https://web.whatsapp.com/send?" + q)
+        ss["wamsg_" + key] = ("success", "WhatsApp khul raha hai aur PDF copy ho chuki hai. Chat mein **Ctrl+V** dabayein, phir **Enter**.")
+    except Exception as e:
+        ss["wamsg_" + key] = ("error", f"PDF copy nahi hui ({e}). Neeche wale hare button se bhejein.")
+
+def wa_panel(pdf, fname, msg, numbers, key):
+    """WhatsApp par PDF - bina API key. Phone: PDF seedha WhatsApp mein. Laptop: chat khulti hai, PDF Ctrl+V / drag se."""
+    import streamlit.components.v1 as components
+    ss = st.session_state
+    st.markdown("**📲 WhatsApp par bhejein**")
+    extra = st.text_input("Kisi aur number par bhejna ho to yahan likhein", key="wax_" + key, placeholder="10 ank ka mobile number")
+    nums, seen = [], set()
+    for lab, raw in list(numbers) + [("Ye number", extra)]:
+        n = wa_number(raw)
+        if n and n not in seen:
+            seen.add(n); nums.append([lab, n])
+    if extra.strip() and not wa_number(extra):
+        st.caption("⚠️ Number sahi nahi lag raha - 10 ank ka mobile number likhein.")
+    if _is_local_windows():
+        cols = st.columns(max(1, min(3, len(nums) or 1)))
+        for i, (lab, n) in enumerate(nums or [["Chat WhatsApp mein chunein", ""]]):
+            cols[i % len(cols)].button(f"🟢 {lab} {n[-10:]}".strip(), key=f"wal_{key}_{i}", use_container_width=True, type="primary",
+                                       on_click=wa_local, args=(pdf, fname, n, msg, key))
+        if "wamsg_" + key in ss:
+            k_, t_ = ss.pop("wamsg_" + key); getattr(st, k_)(t_)
+        else:
+            st.caption("Button dabate hi us number ki WhatsApp chat khulegi aur PDF copy ho jaayegi: chat mein Ctrl+V, phir Enter.")
+        return
+    J = lambda x: json.dumps(x, ensure_ascii=False).replace("<", "\\u003c")
+    html_ = WA_HTML.replace("__B64__", base64.b64encode(pdf).decode()).replace("__NAME__", J(fname)).replace("__MSG__", J(msg)).replace("__NUMS__", J(nums))
+    components.html(html_, height=122 + 48 * max(1, len(nums)))
+
+# ---------- 📤 BRANCH LIST: sirf LR No. + Truck No. ki list, PDF branch ko bhejne ke liye ----------
+BLIST_KEY = "__BRANCH_LISTS__"
+
+def bl_load():
+    """[{id, date, branch, rows: [[lr, truck], ...]}] - padhne mein dikkat ho to error (khaali maankar purani list na mite)."""
+    return json.loads(kv_get(BLIST_KEY) or "[]")
+
+def bl_save(lists):
+    kv_set(BLIST_KEY, json.dumps(lists, ensure_ascii=False))
+
+def bl_pdf(b):
+    """Branch ke liye list: SN, LR No., Truck No. - A4 seedha."""
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image as RLImage
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib import colors
+    from xml.sax.saxutils import escape
+    def p(s, sz=11, f=FR, col=colors.black, al=0):
+        return Paragraph(escape(str(s or "")), ParagraphStyle("x", fontName=f, fontSize=sz, leading=sz * 1.25, textColor=col, alignment=al))
+    OR, NV, W = colors.Color(*PINK), colors.Color(.30, .06, .26), 535
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=30, rightMargin=30, topMargin=24, bottomMargin=34,
+                            title=f"Branch List {b['id']}", author=comp_full())
+    head = [Spacer(1, 30), p(cfg("TAGLINE"), 8.5, FB, al=1), p(cfg("COMPANY_ADDRESS"), 7.5, al=1), p("Mob.: " + cfg("MOBILES"), 7.5, FB, al=1)]
+    lg = RLImage(LOGO, 62, 40, kind="proportional") if os.path.exists(LOGO) else ""
+    ht = Table([[RLImage(io.BytesIO(base64.b64decode(_ART_TRUCK)), 80, 55), head, lg]], colWidths=[84, W - 154, 70])
+    ht.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (2, 0), (2, 0), "RIGHT"),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    wh = colors.white
+    band = Table([[p("LR / TRUCK LIST", 13, FB, wh), p(f"List No. {b['id']}", 10, FB, wh, 1), p(f"Date: {fmt_d(b['date'])}", 10, FB, wh, 2)]],
+                 colWidths=[W * .4, W * .25, W * .35])
+    band.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), NV), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+    body = [ht, Spacer(1, 4), band, Spacer(1, 6)]
+    if b.get("branch"):
+        body += [p(f"To: {b['branch']} Branch", 12, FB), Spacer(1, 6)]
+    data = [[p(h, 11, FB, wh, 1) for h in ("SN", "LR No.", "Truck No.")]]
+    data += [[p(i + 1, al=1), p(lr, 12, FB, al=1), p(tk, 12, FB, al=1)] for i, (lr, tk) in enumerate(b["rows"])]
+    data.append([p(f"TOTAL: {len(b['rows'])} LR", 11, FB), "", ""])
+    t = Table(data, colWidths=[60, 200, W - 260], repeatRows=1)
+    t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), .6, colors.Color(.6, .6, .6)), ("BACKGROUND", (0, 0), (-1, 0), OR), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                           ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("ROWBACKGROUNDS", (0, 1), (-1, -2), [wh, colors.Color(.96, .97, .99)]),
+                           ("SPAN", (0, -1), (-1, -1)), ("BACKGROUND", (0, -1), (-1, -1), colors.Color(.99, .92, .96))]))
+    def foot(c, _):
+        c.setFillColorRGB(0, 0, 0); c.setFont(FR, 8); c.drawString(30, 18, f"{comp_full()}  |  List No. {b['id']}"); c.drawRightString(565, 18, f"Page {c.getPageNumber()}")
+    def first(c, d_):
+        draw_name(c, 126, 812, 354); foot(c, d_)
+    doc.build(body + [t], onFirstPage=first, onLaterPages=foot)
+    return buf.getvalue()
+
+def _bl_add_cb(lid):
+    """LR + Truck jodo. LR list mein pehle se ho to uska truck badlo. Nayi list pehli line par hi ban jaati hai."""
+    ss = st.session_state
+    lr, tk = (re.sub(r"\s+", " ", str(ss.get(k) or "")).strip().upper() for k in ("bl_lr", "bl_truck"))
+    if not lr:
+        ss["blmsg"] = ("error", "LR No. likhein."); return
+    old = str((lr_get(lr) or {}).get("truck") or "").strip().upper()
+    if not tk and not old:
+        ss["blmsg"] = ("error", f"Truck No. likhein (LR {lr} ka truck software mein nahi mila)."); return
+    note = "" if tk else " Truck No. saved LR se aaya."
+    kind = "success"
+    if tk and old and truck_key(tk) != truck_key(old):
+        kind, note = "warning", f" Dhyaan dein: saved LR mein is LR ka truck {old} hai."
+    tk = tk or old
+    try:
+        lists = bl_load()
+        b = next((x for x in lists if x["id"] == lid), None)
+        if b is None:
+            b = {"id": max([x["id"] for x in lists] + [0]) + 1, "date": str(ss.get("bl_date_0") or dt.date.today()),
+                 "branch": str(ss.get("bl_branch_0") or "").strip(), "rows": []}
+            lists.append(b)
+        row = next((r for r in b["rows"] if _norm_no(r[0]) == _norm_no(lr)), None)
+        if row:
+            txt = f"LR {lr} list mein pehle se tha, truck ab {tk} hai."; row[1] = tk
+        else:
+            txt = f"LR {lr} - {tk} jud gaya."; b["rows"].append([lr, tk])
+        bl_save(lists)
+    except Exception as e:
+        ss["blmsg"] = ("error", f"Save nahi hua: {e}"); return
+    ss["bl_pick"] = b["id"]; ss["bl_lr"] = ss["bl_truck"] = ""
+    ss["blmsg"] = (kind, txt + note)
+
+def _bl_edit_cb(lid, what):
+    """Date/branch badlo, line hatao ya poori list hatao."""
+    ss = st.session_state
+    try:
+        lists = bl_load()
+        b = next((x for x in lists if x["id"] == lid), None)
+        if b is None:
+            return
+        if what == "head":
+            b["date"] = str(ss.get(f"bl_date_{lid}") or b["date"]); b["branch"] = str(ss.get(f"bl_branch_{lid}") or "").strip()
+        elif what == "row":
+            gone = set(ss.get(f"bl_rm_{lid}") or [])
+            b["rows"] = [r for r in b["rows"] if r[0] not in gone]; ss[f"bl_rm_{lid}"] = []
+        elif what == "all":
+            lists.remove(b); ss["bl_pick"] = 0; ss["blmsg"] = ("success", f"List No. {lid} hata di gayi.")
+        bl_save(lists)
+    except Exception as e:
+        ss["blmsg"] = ("error", f"Save nahi hua: {e}")
+
+def branch_list_page():
+    ss = st.session_state
+    st.subheader("📤 Branch List")
+    st.caption("Sirf LR No. aur Truck No. bharein. List apne aap save hoti hai, uski PDF branch ko bhej dein.")
+    try:
+        lists = bl_load()
+    except Exception as e:
+        st.error(f"List nahi mil payi: {e}"); return
+    by = {b["id"]: b for b in lists}
+    if ss.get("bl_pick") not in by:
+        ss["bl_pick"] = 0
+    lid = st.selectbox("List", [0] + sorted(by, reverse=True), key="bl_pick",
+                       format_func=lambda i: "➕ Nayi list" if i not in by else f"List {i}  |  {fmt_d(by[i]['date'])}  |  {by[i].get('branch') or '-'}  |  {len(by[i]['rows'])} LR")
+    b = by.get(lid)
+    kw = dict(on_change=_bl_edit_cb, args=(lid, "head")) if b else {}
+    c1, c2 = st.columns(2)
+    c1.date_input("Date", value=dt.date.fromisoformat(b["date"]) if b else dt.date.today(), format="DD-MM-YYYY", key=f"bl_date_{lid}", **kw)
+    c2.text_input("Kis branch ko", value=b.get("branch", "") if b else cfg("BRANCH_OFFICE"), key=f"bl_branch_{lid}", **kw)
+    with st.form("bl_form", clear_on_submit=False):
+        c1, c2 = st.columns(2)
+        c1.text_input("LR No.", key="bl_lr", placeholder="597")
+        c2.text_input("Truck No.", key="bl_truck", placeholder="UP93AT1234", help="LR software mein bana ho to khaali chhod sakte hain, truck apne aap aa jaayega.")
+        st.form_submit_button("➕ List mein jodein", type="primary", use_container_width=True, on_click=_bl_add_cb, args=(lid,))
+    if "blmsg" in ss:
+        k_, t_ = ss.pop("blmsg"); getattr(st, k_)(t_)
+    if not b:
+        st.info("Pehla LR jodte hi nayi list ban jaayegi."); return
+    if b["rows"]:
+        st.dataframe(pd.DataFrame([{"SN": i + 1, "LR No.": r[0], "Truck No.": r[1]} for i, r in enumerate(b["rows"])]), hide_index=True, use_container_width=True)
+        pdf = bl_pdf(b)
+        br = re.sub(r"[^A-Za-z0-9]+", "_", b.get("branch") or "").strip("_")
+        fn = "_".join(x for x in ("Branch_List", str(b["id"]), br, fmt_d(b["date"])) if x) + ".pdf"
+        c1, c2 = st.columns(2)
+        c1.download_button("📄 PDF save karein", pdf, file_name=fn, mime="application/pdf", type="primary", use_container_width=True)
+        with c2:
+            print_button(pdf, "🖨️ Print", "pbl")
+        nums = [("Branch", m.strip()) for m in cfg("BRANCH_MOBILES").split(",") if m.strip()]
+        wa_panel(pdf, fn, f"{comp_full()}\nLR / Truck List No. {b['id']}, Date {fmt_d(b['date'])}, Total {len(b['rows'])} LR", nums, "bl")
+        with st.expander("👁️ PDF ka preview"):
+            st.image(pdf_to_png(pdf), use_container_width=True)
+    with st.expander("✏️ Line ya list hatayein"):
+        st.caption("Truck No. galat ho to wahi LR No. sahi truck ke saath dobara jodein, truck badal jaayega.")
+        st.multiselect("Kaunse LR hatane hain", [r[0] for r in b["rows"]], key=f"bl_rm_{lid}", placeholder="LR chunein")
+        st.button("🗑️ Chune hue LR hatayein", on_click=_bl_edit_cb, args=(lid, "row"), disabled=not ss.get(f"bl_rm_{lid}"), use_container_width=True)
+        if st.checkbox("Poori list hatani hai", key=f"bl_sure_{lid}"):
+            st.button(f"🗑️ List No. {lid} hamesha ke liye hatayein", on_click=_bl_edit_cb, args=(lid, "all"), use_container_width=True)
+
 # ---------- 💾 Backup / Restore (saara data ek file mein; password kabhi file mein nahi jaata) ----------
 _BK_SKIP_KEYS = {PW_ROW, "APP_PASSWORD_HASH"}
 
@@ -4208,7 +4457,7 @@ login_gate()
 init()   # yahan, taaki saare helper functions pehle ban chuke hon (warna agla LR number galat aata tha)
 st.title("🚚 Bolkar LR Bharein")
 st.caption(comp_full())
-MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
+MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📒 LR Register", "🚛 Truck Report", "📤 Branch List", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
 if st.session_state.get("_open_bill_next"):
     open_bill_cb(st.session_state.pop("_open_bill_next"))
 page = st.radio("Menu", MENU, horizontal=True, key="page", label_visibility="collapsed")
@@ -4249,6 +4498,9 @@ if page == "🏢 Parties":
 
 if page == "📒 LR Register":
     register_page()
+
+if page == "📤 Branch List":
+    branch_list_page()
 
 if page == "🚛 Truck Report":
     truck_page()
