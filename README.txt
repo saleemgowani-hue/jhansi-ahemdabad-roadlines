@@ -15,6 +15,7 @@ PEHLI BAAR YE CHECK KAREIN (Company Details page)
 - Digital signature ki photo yahin se lagti hai.
 
 NAYA LR
+- Sirf LR No. aur Truck No. bharkar bhi LR save, PDF aur Print ho jaata hai (branch ko bhejne ke liye). Baaki baad mein Saved LR > Edit se bharein.
 - Mic mein bolein, ya voice file daalein, ya haath se bharein. Consignor, Consignee, From, To aur Truck ke
   dropdown purane LR se bharte hain. Party ka address aur GSTIN ek baar daalne par yaad rehta hai.
 - Truck No. daalte hi us gaadi ke Owner / Driver ka naam aur mobile pichhli LR se aa jaata hai.

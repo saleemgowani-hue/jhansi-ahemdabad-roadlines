@@ -218,7 +218,7 @@ def lr_save(d):
     data = json.dumps(lr_pack(d), ensure_ascii=False)
     now = dt.datetime.now().isoformat(timespec="seconds")
     with db() as c:
-        for p in (d["consignor"], d["consignee"]):
+        for p in filter(None, (d["consignor"], d["consignee"])):
             c.execute("insert or ignore into parties values(?)", (p,))
     sb = _sb()
     if sb:
@@ -728,7 +728,7 @@ def pdf_name(d):
         ds = dt.date.fromisoformat(str(d.get("date"))).strftime("%d-%m-%Y")
     except Exception:
         ds = ""
-    return " ".join(x for x in (clean(d.get("consignor"), 50), clean(d.get("lr_no"), 20), ds) if x) + ".pdf"
+    return " ".join(x for x in (clean(d.get("consignor"), 50), clean(d.get("lr_no"), 20), "" if d.get("consignor") else clean(d.get("truck"), 20), ds) if x) + ".pdf"
 
 def fit_a4(pdf_bytes, landscape=True, margin=18):
     """Har page ko A4 par (printer ke kinare chhod kar) poora fit karo - koi column na kate."""
@@ -2051,8 +2051,8 @@ def save_current(d, auto=False):
     """LR ko save/update karta hai. auto=True: PDF download par apne aap."""
     ss = st.session_state
     no = str(d.get("lr_no", "")).strip()
-    if not no or not d["consignor"] or not d["consignee"]:
-        ss["msg2"] = ("warning" if auto else "error", "LR No, Consignor aur Consignee zaroori hain" + (" - isliye LR save nahi hua." if auto else "."))
+    if not no or not (d["truck"] or (d["consignor"] and d["consignee"])):   # LR No. + Truck No. kaafi hai, baaki khaali chal jaata hai
+        ss["msg2"] = ("warning" if auto else "error", "LR No. aur Truck No. zaroori hain" + (" - isliye LR save nahi hua." if auto else "."))
         return False
     try:
         if lr_exists(no) and ss.get("edit_lr") != no:
@@ -4342,6 +4342,7 @@ if page == "Naya LR":
     d["truck"] = d["truck"].strip().upper(); d["lr_no"] = d["lr_no"].strip()
     d["po_no"] = str(st.session_state.get("f_po", "")).strip()
     d["rate"] = str(st.session_state.get("f_rate", "")).strip(); d["runit"] = st.session_state.get("f_runit", "MT")
+    st.caption("Sirf LR No. aur Truck No. bharkar bhi LR save aur PDF ho jaata hai. Baaki details baad mein Saved LR > Edit se bhar sakte hain.")
     copy_choice("ncopy_new")
     b1, b2, b3 = st.columns(3)
     editing = st.session_state.get("edit_lr")
@@ -4428,7 +4429,7 @@ if page == "Saved LR":
                 st.info("Upar list mein LR par click karein (ya LR number likhein).")
             else:
                 r_ = shown[pick]
-                st.markdown(f"**Chuna gaya LR: {r_['lr_no']}** | {_dd(r_['date'])} | {r_['consignor']} ➜ {r_['consignee']}")
+                st.markdown(f"**Chuna gaya LR: {r_['lr_no']}** | {_dd(r_['date'])} | " + (f"{r_['consignor']} ➜ {r_['consignee']}" if r_['consignor'] or r_['consignee'] else f"Truck {r_['truck']}"))
                 e1, e2 = st.columns(2)
                 e1.button("✏️ Edit / Update karein", type="primary", use_container_width=True,
                           key=f"lr_edit_{r_['lr_no']}", on_click=edit_lr_cb, args=(r_,))
