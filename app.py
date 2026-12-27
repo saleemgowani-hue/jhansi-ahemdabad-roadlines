@@ -1897,12 +1897,14 @@ def make_pdf(d):
         T(950, 1147, d.get("driver"), 26, FB, IN, maxw=340, hs=86); T(1366, 1147, d.get("driver_mob"), 26, FB, IN, maxw=222, hs=86)
         P(36, 259, 1203, "Sign. of Owners/Drivers", 26); DOTS(263, 686, 1201); P(689, 837, 1203, "Sig. of Sender's", 26); DOTS(841, 1136, 1201)
         T(1584, 1202, "For - " + (NAME.title() if NAME.isupper() else NAME), 25.5, FB, PURPLE, "r", maxw=364, hs=88)
-        if d.get("sign", True) and os.path.exists(SIGN):
-            c.drawImage(ImageReader(SIGN), X(1492), Y(1184), 100 * K, 68 * K, preserveAspectRatio=True, anchor="c", mask="auto")
-        P(140, 881, 1251, "The Consignment note issued Subject to terms & Condition Printed overleaf To Pay Rs.", 25)
-        L(882, 1251, 1010, 1251, 1.6)
-        P(1010, 1463, 1251, "Only we are not responsible the leakage & Breakage.", 25)
-        T(946, 1248, "PAID" if ft == "Paid" else "TBB" if ft == "TBB" else (inr(net).replace(".00", "") if (tot or adv) else ""), 25, FB, IN, "c", maxw=122, hs=86)
+        signed = d.get("sign", True) and os.path.exists(SIGN)
+        e = 104 if signed else 0      # sign ke liye neeche ki line thodi baayen, daayen kone mein jagah
+        P(140 - e, 881 - e, 1251, "The Consignment note issued Subject to terms & Condition Printed overleaf To Pay Rs.", 25)
+        L(882 - e, 1251, 1010 - e, 1251, 1.6)
+        P(1010 - e, 1463 - e, 1251, "Only we are not responsible the leakage & Breakage.", 25)
+        T(946 - e, 1248, "PAID" if ft == "Paid" else "TBB" if ft == "TBB" else (inr(net).replace(".00", "") if (tot or adv) else ""), 25, FB, IN, "c", maxw=122, hs=86)
+        if signed:                    # company ke naam ke theek neeche
+            c.drawImage(ImageReader(SIGN), X(1370), Y(1262), 220 * K, 58 * K, preserveAspectRatio=True, anchor="c", mask="auto")
         c.showPage()
     c.save()
     return fit_a4(buf.getvalue(), landscape=True, margin=14)   # A4 page par, kinaron se andar
