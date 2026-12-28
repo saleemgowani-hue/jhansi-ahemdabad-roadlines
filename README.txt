@@ -32,6 +32,8 @@ TRUCK REPORT
 
 BAAKI
 - Saved LR / Saved Bills: list mein line par click karein, phir Edit, PDF ya Print.
+- Delete: Saved LR / Saved Bills mein chunkar neeche "delete karein" kholein, tick karein, phir Delete. Bill mein juda LR
+  tabhi hatega jab pehle uska bill delete ho.
 - Bill: ek ya kai LR ka ek bill. "GST (RCM 5%)" chunein to tax table chhapti hai (total mein nahi judta), "Non GST" mein tax nahi chhapta.
   Party ka GST / Non GST Parties page par ek baar set karein, bill mein apne aap aayega. TDS / documents wala section nahi hai.
 - Parties, LR Register (Excel), Reports (Day-wise, Month-wise, LR Details Excel), Password.

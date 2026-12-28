@@ -2879,6 +2879,70 @@ def save_bill(d, b, auto=False):
         ss["bmsg"] = ("error", f"Bill save nahi hua: {e}")
         return False
 
+def bill_delete(lr_no):
+    """LR ka bill hatao. LR rehte hain; is bill mein jude baaki LR bhi phir se bina bill ke ho jaate hain."""
+    rows = lr_all(); n = _norm_no(lr_no)
+    main = next((x for x in rows if _norm_no(x["lr_no"]) == n), None)
+    if not main or not main.get("bill"):
+        raise RuntimeError("ye bill ab list mein nahi hai")
+    for x in rows:
+        if _norm_no((x.get("billed_in") or {}).get("lr")) == n:
+            lr_save(dict(x, billed_in=None))
+    lr_save(dict(main, bill=None))
+    return main["bill"].get("inv_no", "")
+
+def lr_delete(no):
+    """Ek LR hamesha ke liye hatao. Bill mein ho to pehle bill hatana padega (bill ka hisaab na bigde)."""
+    d = next((x for x in lr_all() if _norm_no(x["lr_no"]) == _norm_no(no)), None)
+    if not d:
+        raise RuntimeError("ye LR ab list mein nahi hai")
+    b = d.get("bill") or d.get("billed_in")
+    if b:
+        raise RuntimeError(f"ye LR Bill {b.get('inv_no', '')} mein hai, pehle wo bill delete karein")
+    sb = _sb()
+    if sb:
+        import requests
+        from urllib.parse import quote
+        h = dict(sb[1]); h["Prefer"] = "return=representation"
+        r = requests.delete(sb[0] + "/rest/v1/" + TABLE + "?lr_no=eq." + quote(str(d["lr_no"]), safe=""), headers=h, timeout=20)
+        _chk(r)
+        if not r.json():
+            raise RuntimeError("Supabase ne LR nahi hataya")
+    else:
+        with db() as c:
+            c.execute("delete from lr where lr_no=?", (d["lr_no"],))
+    for g in (lr_numbers, party_names, place_names, truck_names):
+        g.clear()
+
+def _delete_cb(kind, no):
+    """Saved LR / Saved Bills ka Delete button."""
+    ss = st.session_state
+    try:
+        if kind == "bill":
+            inv = bill_delete(no)
+            ss["delmsg"] = ("success", f"Bill {inv} delete ho gaya. Uske LR saved hain, unka naya bill ban sakta hai.")
+        else:
+            lr_delete(no)
+            ss["delmsg"] = ("success", f"LR {no} delete ho gaya.")
+            if _norm_no(ss.get("edit_lr")) == _norm_no(no):
+                reset_form()          # form mein khula tha - galti se dobara save na ho
+    except Exception as e:
+        ss["delmsg"] = ("error", f"Delete nahi hua: {e}."); return
+    ss["bill_lr"] = ss["b_for"] = None
+    ss["lr_jump"] = ss["sb_jump"] = ""
+    ss["_tbl_gen"] = ss.get("_tbl_gen", 0) + 1   # list ka purana selection hatao
+
+def _del_msg():
+    if "delmsg" in st.session_state:
+        k_, t_ = st.session_state.pop("delmsg"); getattr(st, k_)(t_)
+
+def delete_ui(kind, no, label, note):
+    """Pehle tick, phir Delete - galti se na hate."""
+    with st.expander(f"🗑️ {label} delete karein"):
+        st.caption(note)
+        sure = st.checkbox(f"Haan, {label} hamesha ke liye delete karna hai", key=f"sure_{kind}_{no}_{st.session_state.get('_tbl_gen', 0)}")
+        st.button(f"🗑️ {label} Delete", key=f"del_{kind}_{no}", disabled=not sure, use_container_width=True, on_click=_delete_cb, args=(kind, no))
+
 def open_bill_cb(lr_no):
     bi = (lr_get(lr_no) or {}).get("billed_in") or {}
     if bi.get("lr"):
@@ -3431,7 +3495,7 @@ def _bill_table(df):
     st.caption("👇 List mein kisi bhi bill ki line par click karein, neeche uske Edit / PDF / Print button aa jayenge.")
     try:
         ev = st.dataframe(df, hide_index=True, use_container_width=True, on_select="rerun",
-                          selection_mode="single-row", key="sb_table")
+                          selection_mode="single-row", key=f"sb_table_{st.session_state.get('_tbl_gen', 0)}")
         return list(ev.selection.rows) if ev is not None else []
     except TypeError:
         st.dataframe(df, hide_index=True, use_container_width=True)
@@ -3461,6 +3525,7 @@ def _bill_pick_ui(shown, sel):
 def saved_bills_page():
     ss = st.session_state
     st.subheader("🗂️ Saved Bills")
+    _del_msg()
     try:
         rows = [r for r in lr_all() if (r.get("bill") or {}).get("inv_no")]
     except Exception as e:
@@ -3521,6 +3586,7 @@ def saved_bills_page():
             st.image(pdf_to_png(pdf), use_container_width=True)
         except Exception as e:
             st.caption(f"Preview nahi bana: {e}")
+    delete_ui("bill", r["lr_no"], f"Bill {b.get('inv_no', '')}", f"Sirf bill hatega. LR {', '.join(b.get('lrs') or [r['lr_no']])} saved rahenge.")
 
 # ---------- REPORTS: din-wise / mahine-wise LR report (screen + Excel) ----------
 def _lr_date(r):
@@ -4401,6 +4467,7 @@ if page == "Naya LR":
     st.button("➕ Naya LR (form saaf)", use_container_width=True, on_click=reset_form)
 
 if page == "Saved LR":
+    _del_msg()
     st.caption("Storage: " + storage_mode())
     try:
         rows = lr_all()
@@ -4426,7 +4493,7 @@ if page == "Saved LR":
         st.caption("👇 List mein kisi bhi LR ki line par click karein, neeche uske Edit / Bill / Print button aa jayenge.")
         try:
             ev = st.dataframe(df, use_container_width=True, hide_index=True, on_select="rerun",
-                              selection_mode="single-row", key="lr_table")
+                              selection_mode="single-row", key=f"lr_table_{st.session_state.get('_tbl_gen', 0)}")
             sel = list(ev.selection.rows) if ev is not None else []
         except TypeError:   # bahut purana Streamlit
             st.dataframe(df, use_container_width=True, hide_index=True)
@@ -4467,6 +4534,11 @@ if page == "Saved LR":
                             print_button(make_bill_pdf(r_, r_["bill"]), f"🖨️ Bill {r_['bill'].get('inv_no', '')} Print", "sbill")
                         except Exception as e:
                             st.caption(f"Bill print nahi bana: {e}")
+                _bl = r_.get("bill") or r_.get("billed_in")
+                if _bl:
+                    st.caption(f"🗑️ Ye LR Bill {_bl.get('inv_no', '')} mein hai. Delete karne ke liye pehle Saved Bills se wo bill delete karein.")
+                else:
+                    delete_ui("lr", r_["lr_no"], f"LR {r_['lr_no']}", "LR ki saari details hat jaayengi, wapas nahi aayengi. Zaroorat ho to pehle Backup le lein.")
         else:
             st.warning("Koi LR nahi mila.")
         st.download_button("⬇️ Excel/CSV", df.to_csv(index=False).encode("utf-8-sig"), "lr_list.csv", "text/csv")
