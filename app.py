@@ -3989,6 +3989,853 @@ def truck_page():
     with st.expander("👁️ Report ka preview"):
         st.image(pdf_to_png(pdf), use_container_width=True)
 
+# ---------- 💰 HISAB: gaadi ka kharcha, party payment, driver advance, EMI, profit ----------
+import uuid
+FIN_PRE = "__FIN__"      # har entry apni alag row mein: do log ek saath bharein to bhi kisi ki entry nahi mitti
+FLEET_KEY = "__FLEET__"  # apni gaadiyan aur unki EMI
+EXP_CATS = ["Diesel", "Toll Tax / FASTag", "Driver Salary", "Driver Kharcha", "Repairing & Maintenance", "Tyre", "Insurance", "EMI", "Other"]
+PAY_MODES = ["Cash", "UPI", "Bank", "Cheque"]
+FIN_KINDS = {"exp": "Gaadi ka kharcha", "pay": "Party se payment aaya", "dadv": "Driver ko advance diya", "dret": "Driver ne paisa lautaya"}
+NO_TRUCK = "(gaadi no. nahi)"
+OFFICE = "Office / bina gaadi"
+
+def _fin_put(rows):
+    """[(key, text)] ek saath save. 'updated' aaj ka jaata hai, tabhi doosre mobile par bhi badlaav turant dikhta hai."""
+    sb = _sb()
+    if sb:
+        import requests
+        h = dict(sb[1]); h["Prefer"] = "resolution=merge-duplicates"
+        now = dt.datetime.utcnow().isoformat(timespec="seconds") + "Z"
+        _chk(requests.post(sb[0] + "/rest/v1/" + TABLE + "?on_conflict=lr_no", headers=h, timeout=30,
+                           json=[{"lr_no": k, "data": v, "updated": now} for k, v in rows]))
+        _lr_cache().clear()
+        return
+    with db() as c:
+        c.executemany("insert or replace into settings values(?,?)", rows)
+
+def fin_save(*entries):
+    at = dt.datetime.now().isoformat(timespec="microseconds")
+    out = []
+    for e in entries:
+        e = dict(e); e["id"] = e.get("id") or uuid.uuid4().hex[:16]; e["at"] = e.get("at") or at
+        out.append((FIN_PRE + e["id"], json.dumps(e, ensure_ascii=False)))
+    _fin_put(out)
+
+def fin_delete(eid):
+    key = FIN_PRE + str(eid); sb = _sb()
+    if sb:
+        import requests
+        _chk(requests.delete(sb[0] + "/rest/v1/" + TABLE + f"?lr_no=eq.{key}", headers=sb[1], timeout=20))
+        _lr_cache().clear()
+        return
+    with db() as c:
+        c.execute("delete from settings where k=?", (key,))
+
+def _fin_parse(pairs):
+    """[(key, text)] -> entries, purani pehle"""
+    out = []
+    for k, v in pairs:
+        if str(k).startswith(FIN_PRE):
+            try:
+                e = json.loads(v)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(e, dict) and e.get("kind") in FIN_KINDS:
+                e["id"] = str(k)[len(FIN_PRE):]; out.append(e)
+    return sorted(out, key=lambda e: (str(e.get("date")), str(e.get("at"))))
+
+def fin_all():
+    sb = _sb()
+    if sb:
+        return _fin_parse((x["lr_no"], x["data"]) for x in _sb_rows(sb))
+    with db() as c:
+        return _fin_parse(c.execute("select k, v from settings where substr(k,1,?)=?", (len(FIN_PRE), FIN_PRE)).fetchall())
+
+def fleet_get():
+    """{truck_key: {name, driver, bank, loan, emi, kist, first, pehle}}"""
+    try:
+        f = json.loads(kv_get(FLEET_KEY) or "{}")
+    except ValueError:
+        return {}
+    return f if isinstance(f, dict) else {}
+
+def _fin_load():
+    try:
+        return lr_all(), fin_all(), fleet_get()
+    except Exception as e:
+        st.error(f"Hisab nahi mil paya: {e}")
+        return None
+
+def _edate(e):
+    try:
+        return dt.date.fromisoformat(str(e.get("date")))
+    except ValueError:
+        return None
+
+def _amt(e):
+    return round(num(e.get("amount")), 2)
+
+def _nm(x):
+    return re.sub(r"\s+", " ", str(x or "")).strip()
+
+def _dmy(d):
+    return d.strftime("%d-%m-%Y") if d else ""
+
+def lr_party(r, bill=None):
+    """Is LR ka paisa kisse lena hai: bill bana ho to bill wali party, To Pay mein consignee, warna consignor."""
+    if bill and _nm(bill.get("buyer")):
+        return _nm(bill["buyer"])
+    a, b = _nm(r.get("consignee")), _nm(r.get("consignor"))
+    return (a or b if r.get("ftype") == "To Pay" else b or a) or "(party nahi likhi)"
+
+def fin_book(rows, fins, skip=None):
+    """Saare LR + entries ka hisab.
+    Trip = ek gaadi ki ek din ki saari LR. Bill bana ho to bill ki rakam, warna LR ka Freight + Labour.
+    Payment: LR ka advance -> chuna hua LR / bill -> bacha paisa usi party ke sabse purane baaki LR mein."""
+    fins = [e for e in fins if e.get("id") != skip]
+    lrs, bills = {}, {}
+    for r in rows:
+        tot = lr_money(r)[2]
+        lrs[_norm_no(r["lr_no"])] = {"r": r, "no": str(r["lr_no"]), "date": _lr_date(r), "party": lr_party(r), "income": tot, "due": tot, "bill": ""}
+    for r in rows:
+        b = r.get("bill")
+        if not b:
+            continue
+        taxable, grand = tax_calc(b)[2], tax_calc(b)[4]
+        inv = str(b.get("inv_no") or "")
+        for x in bill_lines(r, b):
+            k = _norm_no(x.get("lr_no")) or _norm_no(r["lr_no"])
+            if k not in lrs:
+                continue
+            a = num(x.get("amount"))
+            if a:
+                lrs[k]["income"] = round(a, 2); lrs[k]["due"] = round(a * (grand / taxable if taxable else 1), 2)
+            lrs[k]["party"] = lr_party(lrs[k]["r"], b); lrs[k]["bill"] = inv
+            bills.setdefault(inv, []).append(k)
+    pool, names = {}, {}
+    def jama(party, a):
+        if a > 0:
+            names.setdefault(_pkey(party), party); pool[_pkey(party)] = round(pool.get(_pkey(party), 0) + a, 2)
+    for v in lrs.values():
+        names.setdefault(_pkey(v["party"]), v["party"])
+        adv = num(v["r"].get("advance"))
+        v["got"] = v["due"] if v["r"].get("ftype") == "Paid" else min(adv, v["due"])
+        if v["r"].get("ftype") != "Paid":
+            jama(v["party"], round(adv - v["got"], 2))
+    for e in fins:
+        if e["kind"] != "pay":
+            continue
+        left, party = _amt(e), _nm(e.get("party"))
+        for k in (_norm_no(x) for x in e.get("lrs") or []):
+            if k in lrs and left > 0:
+                a = min(left, round(lrs[k]["due"] - lrs[k]["got"], 2)); party = lrs[k]["party"]
+                if a > 0:
+                    lrs[k]["got"] = round(lrs[k]["got"] + a, 2); left = round(left - a, 2)
+        jama(party or "(party nahi likhi)", left)
+    for v in sorted(lrs.values(), key=lambda v: (v["date"] or dt.date.min, v["no"])):
+        p = _pkey(v["party"]); a = min(pool.get(p, 0), round(v["due"] - v["got"], 2))
+        if a > 0:
+            v["got"] = round(v["got"] + a, 2); pool[p] = round(pool[p] - a, 2)
+    trips = {}
+    for k, v in lrs.items():
+        v["baki"] = round(v["due"] - v["got"], 2)
+        t = trips.setdefault((truck_key(v["r"].get("truck")), v["date"]),
+                             {"truck": truck_key(v["r"].get("truck")), "name": _nm(v["r"].get("truck")).upper() or NO_TRUCK, "date": v["date"], "lrs": [], "exp": []})
+        t["lrs"].append(v); v["trip"] = t
+    loose = []
+    for e in fins:
+        if e["kind"] == "exp":
+            v = lrs.get(_norm_no(e.get("trip_lr"))) if e.get("trip_lr") else None
+            # LR ki gaadi baad mein badal gayi ho to kharcha apni asli gaadi par hi rehta hai
+            (v["trip"]["exp"] if v and v["trip"]["date"] and v["trip"]["truck"] == truck_key(e.get("truck")) else loose).append(e)
+    for t in trips.values():
+        t["lrs"].sort(key=lambda v: v["no"])
+        t["route"] = ", ".join(dict.fromkeys(f"{_nm(v['r'].get('frm')) or '?'} - {_nm(v['r'].get('to')) or '?'}" for v in t["lrs"]))
+        t["nos"] = ", ".join(v["no"] for v in t["lrs"]); t["driver"] = next((_nm(v["r"].get("driver")) for v in t["lrs"] if _nm(v["r"].get("driver"))), "")
+        for f in ("income", "due", "got", "baki"):
+            t[f] = round(sum(v[f] for v in t["lrs"]), 2)
+        t["cost"] = round(sum(_amt(e) for e in t["exp"]), 2); t["profit"] = round(t["income"] - t["cost"], 2)
+    return {"lrs": lrs, "bills": bills, "trips": sorted(trips.values(), key=lambda t: (t["date"] or dt.date.min, t["truck"])),
+            "loose": loose, "extra": {p: a for p, a in pool.items() if a > 0}, "names": names}
+
+def fin_slice(book, a=None, z=None, truck=None):
+    """Samay (aur gaadi) ka hisab. Trip ka kharcha trip ki date mein, baaki kharcha apni date mein."""
+    ok = lambda d: (a is None and z is None) or (d is not None and a <= d <= z)
+    trips = [t for t in book["trips"] if ok(t["date"]) and (truck is None or t["truck"] == truck)]
+    loose = [e for e in book["loose"] if ok(_edate(e)) and (truck is None or truck_key(e.get("truck")) == truck)]
+    s = {k: round(sum(t[k] for t in trips), 2) for k in ("income", "due", "got", "baki", "cost")}
+    s["loose"] = round(sum(_amt(e) for e in loose), 2)
+    s["exp"] = round(s["cost"] + s["loose"], 2); s["profit"] = round(s["income"] - s["exp"], 2)
+    return {"trips": trips, "loose": loose, "sum": s, "exps": sorted([(e, t) for t in trips for e in t["exp"]] + [(e, None) for e in loose], key=lambda x: str(x[0].get("date")))}
+
+def cat_sum(sl):
+    out = {c: 0.0 for c in EXP_CATS}
+    for e, _ in sl["exps"]:
+        c = e.get("cat") if e.get("cat") in out else "Other"
+        out[c] = round(out[c] + _amt(e), 2)
+    return out
+
+def all_trucks(rows, fins, fleet):
+    """{key: number} - pehle apni gaadiyan, phir jo LR ya kharche mein aayi"""
+    out = {k: v.get("name") or k for k, v in sorted(fleet.items())}
+    for x in [r.get("truck") for r in rows] + [e.get("truck") for e in fins]:
+        if truck_key(x):
+            out.setdefault(truck_key(x), _nm(x).upper())
+    return out
+
+def all_drivers(rows, fins, fleet):
+    seen = {}
+    for x in [f.get("driver") for f in fleet.values()] + [e.get("driver") for e in fins] + [r.get("driver") for r in rows]:
+        if _pkey(x):
+            seen.setdefault(_pkey(x), _nm(x))
+    return [seen[k] for k in sorted(seen)]
+
+def truck_wise(book, a, z, trucks):
+    """Har gaadi ki kamai / kharcha. Aakhir mein bina gaadi wala kharcha."""
+    keys = list(trucks)
+    if any(not t["truck"] for t in fin_slice(book, a, z)["trips"]) or any(not truck_key(e.get("truck")) for e in fin_slice(book, a, z)["loose"]):
+        keys.append("")
+    out = []
+    for k in keys:
+        sl = fin_slice(book, a, z, k)
+        out.append({"key": k, "name": trucks.get(k, OFFICE), "trips": len(sl["trips"]), "cats": cat_sum(sl), **sl["sum"]})
+    return out
+
+def _madd(d, n):
+    import calendar
+    y, m = divmod(d.year * 12 + d.month - 1 + n, 12)
+    return dt.date(y, m + 1, min(d.day, calendar.monthrange(y, m + 1)[1]))
+
+def emi_rows(fleet, fins, today=None):
+    """Har gaadi ka loan. Jama = pehle bhari kist + software mein likhi EMI."""
+    today = today or dt.date.today(); out = []
+    for k, f in sorted(fleet.items()):
+        emi, n = num(f.get("emi")), int(num(f.get("kist")))
+        if emi <= 0 or n <= 0:
+            continue
+        here = round(sum(_amt(e) for e in fins if e["kind"] == "exp" and e.get("cat") == "EMI" and truck_key(e.get("truck")) == k), 2)
+        total = round(emi * n, 2); paid = round(emi * int(num(f.get("pehle"))) + here, 2)
+        left = max(round(total - paid, 2), 0); done = min(int((paid + .5) // emi), n)
+        first = _edate({"date": f.get("first")})
+        due_n = sum(1 for i in range(n) if _madd(first, i) <= today) if first else 0
+        out.append({"name": f.get("name") or k, "bank": f.get("bank", ""), "loan": num(f.get("loan")), "emi": emi, "n": n, "total": total, "paid": paid, "left": left,
+                    "done": done, "left_n": n - done, "next": _madd(first, done) if first and left else None, "last": _madd(first, n - 1) if first else None,
+                    "late": max(round(min(due_n * emi, total) - paid, 2), 0)})
+    return out
+
+def driver_rows(fins):
+    """Baaki = diya hua advance - advance se kiya kharcha - advance mein kati salary - lautaya paisa"""
+    out = {}
+    for e in fins:
+        k = _pkey(e.get("driver"))
+        if not k or not (e["kind"] in ("dadv", "dret") or (e["kind"] == "exp" and e.get("by") == "driver")):
+            continue
+        g = out.setdefault(k, {"name": _nm(e["driver"]), "adv": 0.0, "exp": 0.0, "sal": 0.0, "ret": 0.0, "led": []})
+        f = {"dadv": "adv", "dret": "ret"}.get(e["kind"]) or ("sal" if e.get("cat") == "Driver Salary" else "exp")
+        g[f] = round(g[f] + _amt(e), 2); g["led"].append(e)
+    for g in out.values():
+        g["baki"] = round(g["adv"] - g["exp"] - g["sal"] - g["ret"], 2)
+    return [out[k] for k in sorted(out)]
+
+def party_rows(book):
+    out = {}
+    for v in book["lrs"].values():
+        g = out.setdefault(_pkey(v["party"]), {"name": book["names"][_pkey(v["party"])], "n": 0, "due": 0.0, "got": 0.0, "baki": 0.0, "extra": 0.0, "lrs": []})
+        g["n"] += 1; g["lrs"].append(v)
+        for f in ("due", "got", "baki"):
+            g[f] = round(g[f] + v[f], 2)
+    for p, a in book["extra"].items():
+        g = out.setdefault(p, {"name": book["names"][p], "n": 0, "due": 0.0, "got": 0.0, "baki": 0.0, "extra": 0.0, "lrs": []})
+        g["extra"] = a; g["got"] = round(g["got"] + a, 2)
+    return sorted(out.values(), key=lambda g: (-g["baki"], g["name"]))
+
+def month_rows(book, a, z):
+    out, m = [], a.replace(day=1)
+    while m <= z:
+        e = _madd(m, 1) - dt.timedelta(days=1)
+        sl = fin_slice(book, max(m, a), min(e, z))
+        out.append({"m": m, "trips": len(sl["trips"]), "cats": cat_sum(sl), **sl["sum"]})
+        m = _madd(m, 1)
+    return out
+
+# --- table ek hi baar banti hai, wahi screen, PDF aur Excel teeno mein jaati hai ---
+# table = {"title", "heads": [(naam, chaudai, kism)], "rows": [[...]], "total": True}; kism: t = text, d = date, n = ginti, r = rupaye
+def _cell(v, kind):
+    if v is None or v == "":
+        return ""
+    if kind == "d":
+        return _dmy(v) if isinstance(v, dt.date) else str(v)
+    return inr(v) if kind == "r" else f"{v:g}" if kind == "n" else str(v)
+
+def _tot(t):
+    out = []
+    for i, (h, w, k) in enumerate(t["heads"]):
+        out.append("TOTAL" if i == 0 else round(sum(num(r[i]) for r in t["rows"]), 2) if k in "rn" and h not in t.get("nosum", ()) else None)
+    return out
+
+def show_table(t, key=None):
+    rows = t["rows"] + ([_tot(t)] if t.get("total") and len(t["rows"]) > 1 else [])
+    hs = t["heads"]
+    st.dataframe(pd.DataFrame([[("TOTAL" if i == 0 and v == "TOTAL" else _cell(v, hs[i][2])) for i, v in enumerate(r)] for r in rows], columns=[h[0] for h in hs]),
+                 hide_index=True, use_container_width=True, key=key)
+
+def tables_pdf(title, period, tables, metrics=()):
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib import colors
+    from xml.sax.saxutils import escape
+    p = lambda s, sz=8, f=FR, col=colors.black, al=0: Paragraph(escape(str(s if s is not None else "")), ParagraphStyle("x", fontName=f, fontSize=sz, leading=sz * 1.25, textColor=col, alignment=al))
+    W, NV = 802, colors.Color(.30, .06, .26)
+    band = Table([[p(title, 13, FB, colors.white), p(period, 9.5, FB, colors.white, 2)]], colWidths=[W * .62, W * .38],
+                 style=[("BACKGROUND", (0, 0), (-1, -1), NV), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)])
+    el = [Spacer(1, 30), p(cfg("COMPANY_ADDRESS"), 8.5, al=1), p("Mob.: " + cfg("MOBILES"), 8.5, FB, al=1), Spacer(1, 4), band, Spacer(1, 6)]
+    if metrics:
+        el += [Table([[p(a, 8.5, al=1) for a, _ in metrics], [p("Rs " + inr(b), 12, FB, colors.Color(.75, .1, .1) if b < 0 else colors.black, 1) for _, b in metrics]],
+                     colWidths=[W / len(metrics)] * len(metrics), style=[("BOX", (0, 0), (-1, -1), .7, colors.grey), ("LINEBEFORE", (1, 0), (-1, -1), .4, colors.grey), ("BOTTOMPADDING", (0, 1), (-1, 1), 7)]), Spacer(1, 8)]
+    for t in tables:
+        hs = t["heads"]; ws = sum(h[1] for h in hs); sz = 7 if len(hs) > 12 else 8
+        al = lambda k: {"r": 2, "n": 1, "d": 1}.get(k, 0)
+        data = [[p(h[0], sz, FB, colors.white, 1) for h in hs]] + [[p(_cell(v, hs[i][2]), sz, al=al(hs[i][2])) for i, v in enumerate(r)] for r in t["rows"]]
+        if t.get("total"):
+            data.append([p("TOTAL" if i == 0 else _cell(v, hs[i][2]), sz, FB, al=al(hs[i][2]) if i else 0) for i, v in enumerate(_tot(t))])
+        if not t["rows"]:
+            data.append([p("Koi entry nahi", sz)] + [""] * (len(hs) - 1))
+        x = Table(data, colWidths=[h[1] * W / ws for h in hs], repeatRows=1)
+        x.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), .5, colors.Color(.6, .6, .6)), ("BACKGROUND", (0, 0), (-1, 0), colors.Color(*PINK)), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3)] + ([("BACKGROUND", (0, -1), (-1, -1), colors.Color(.99, .92, .96))] if t.get("total") else [])))
+        el += ([Paragraph(escape(t["title"]), ParagraphStyle("h", fontName=FB, fontSize=10.5, leading=16, keepWithNext=1))] if t.get("title") else []) + [x, Spacer(1, 10)]
+    def foot(c, _):
+        c.setFont(FR, 8); c.drawString(22, 14, f"{comp_full()}  |  {title}"); c.drawRightString(820, 14, f"Page {c.getPageNumber()}")
+    def first(c, d_):
+        draw_name(c, 421 - 210, 577, 420); foot(c, d_)
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=20, rightMargin=20, topMargin=18, bottomMargin=28, title=title, author=comp_full()).build(el, onFirstPage=first, onLaterPages=foot)
+    return buf.getvalue()
+
+def tables_to_wb(wb, tables, period=""):
+    """Har table apni sheet mein, total formula se."""
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    from openpyxl.utils import get_column_letter as GL
+    s_ = Side(style="thin", color="9E9E9E"); box = Border(left=s_, right=s_, top=s_, bottom=s_)
+    F = lambda **k: Font(name="Arial", **k)
+    for t in tables:
+        name = re.sub(r"[\[\]:*?/\\]", " ", t.get("sheet") or t["title"])[:28].strip() or "Report"
+        base, i = name, 2
+        while name in wb.sheetnames:
+            name, i = f"{base} {i}", i + 1
+        ws = wb.create_sheet(name); hs = t["heads"]; nc = len(hs)
+        for r, (txt, z) in enumerate(((comp_full().upper(), 14), (f"{t['title']}   {period}".strip(), 11)), 1):
+            ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=nc)
+            c = ws.cell(r, 1, txt); c.data_type = "s"; c.font = F(bold=True, size=z); c.alignment = Alignment(horizontal="center")
+        for i, (h, w, k) in enumerate(hs, 1):
+            ws.column_dimensions[GL(i)].width = max(8, w / 5.2 + 3)
+            c = ws.cell(4, i, h); c.font = F(bold=True, color="FFFFFF", size=10); c.fill = PatternFill("solid", fgColor="D6138B"); c.border = box
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.row_dimensions[4].height = 30; n = 5
+        for row in t["rows"]:
+            for i, v in enumerate(row, 1):
+                c = ws.cell(n, i, None if v == "" else v); c.border = box; c.font = F(size=10); k = hs[i - 1][2]
+                if isinstance(v, str):
+                    c.data_type = "s"
+                c.number_format = {"d": "dd-mm-yyyy", "r": "#,##0.00"}.get(k, "General"); c.alignment = Alignment(vertical="center", wrap_text=k == "t")
+            n += 1
+        if t.get("total"):
+            for i, (h, w, k) in enumerate(hs, 1):
+                c = ws.cell(n, i, "Total" if i == 1 else (f"=SUM({GL(i)}5:{GL(i)}{n - 1})" if t["rows"] else 0) if k in "rn" and h not in t.get("nosum", ()) else None)
+                c.font = F(bold=True, size=10); c.border = box; c.fill = PatternFill("solid", fgColor="FCE9F3"); c.number_format = "#,##0.00" if k == "r" else "General"
+        ws.freeze_panes = "A5"; ws.print_title_rows = "4:4"; ws.page_setup.orientation = "landscape"; ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0; ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+def tables_xlsx(tables, period=""):
+    from openpyxl import Workbook
+    wb = Workbook(); wb.remove(wb.active); tables_to_wb(wb, tables, period)
+    buf = io.BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+def fin_out(title, period, tables, metrics=(), key="fo"):
+    """PDF / Excel / Print teeno button"""
+    fn = re.sub(r"[^A-Za-z0-9]+", "_", f"{title} {period}").strip("_")
+    c1, c2, c3 = st.columns(3)
+    try:
+        pdf = tables_pdf(title.upper(), period, tables, metrics)
+        c1.download_button("📄 PDF", pdf, file_name=fn + ".pdf", mime="application/pdf", type="primary", use_container_width=True, key=key + "_pdf")
+        with c3:
+            print_button(pdf, "🖨️ Print", key)
+    except Exception as e:
+        c1.caption(f"PDF nahi bani: {e}")
+    c2.download_button("📥 Excel", tables_xlsx(tables, period), file_name=fn + ".xlsx", use_container_width=True, key=key + "_xl",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+T_TRUCK = [("Gaadi", 84, "t"), ("Trip", 34, "n"), ("Kamai", 70, "r")]
+T_CATS = [(c, 58, "r") for c in ("Diesel", "Toll", "Driver Salary", "Driver Kharcha", "Repairing", "Tyre", "Insurance", "EMI", "Other")]
+T_END = [("Kul Kharcha", 70, "r"), ("Net Profit", 70, "r")]
+
+def tbl_trucks(tw):
+    return {"title": "Truck Wise Report", "total": True, "heads": T_TRUCK + T_CATS + T_END,
+            "rows": [[g["name"], g["trips"], g["income"]] + list(g["cats"].values()) + [g["exp"], g["profit"]] for g in tw]}
+
+def tbl_months(mr):
+    return {"title": "Monthly Profit and Loss", "total": True, "heads": [("Mahina", 84, "t")] + T_TRUCK[1:] + T_CATS + T_END,
+            "rows": [[g["m"].strftime("%b %Y"), g["trips"], g["income"]] + list(g["cats"].values()) + [g["exp"], g["profit"]] for g in mr]}
+
+def tbl_trips(trips):
+    return {"title": "Trip Wise Report", "total": True, "heads": [("Date", 56, "d"), ("Gaadi", 74, "t"), ("Kahan se - kahan", 150, "t"), ("LR No.", 80, "t"), ("Driver", 76, "t"),
+            ("Kamai", 66, "r"), ("Kharcha", 66, "r"), ("Net Profit", 66, "r"), ("Paisa mila", 66, "r"), ("Baaki", 66, "r")],
+            "rows": [[t["date"] or "", t["name"], t["route"], t["nos"], t["driver"], t["income"], t["cost"], t["profit"], t["got"], t["baki"]] for t in trips]}
+
+def exp_note(e):
+    return " | ".join(x for x in (("Driver ke advance se: " + _nm(e.get("driver"))) if e.get("by") == "driver" else _nm(e.get("driver")), _nm(e.get("note"))) if x)
+
+def exp_cat(e):
+    return f"Other: {_nm(e['cat2'])}" if e.get("cat") == "Other" and _nm(e.get("cat2")) else str(e.get("cat") or "Other")
+
+def tbl_exps(exps):
+    return {"title": "Kharcha", "total": True, "heads": [("Date", 56, "d"), ("Gaadi", 76, "t"), ("Kharcha", 110, "t"), ("Trip", 190, "t"), ("Detail", 170, "t"), ("Kaise", 50, "t"), ("Amount", 70, "r")],
+            "rows": [[_edate(e) or "", _nm(e.get("truck")).upper() or "Office", exp_cat(e), f"{_dmy(t['date'])}  {t['route']}  (LR {t['nos']})" if t else "", exp_note(e), "Driver" if e.get("by") == "driver" else e.get("mode", ""), _amt(e)] for e, t in exps]}
+
+def tbl_parties(pr):
+    return {"title": "Party Payment Report", "total": True, "heads": [("Party", 210, "t"), ("Kul LR", 44, "n"), ("Kul rakam", 90, "r"), ("Mil chuka", 90, "r"), ("Baaki", 90, "r"), ("Zyada jama", 80, "r")],
+            "rows": [[g["name"], g["n"], g["due"], g["got"], g["baki"], g["extra"]] for g in pr]}
+
+def tbl_party_lrs(g):
+    return {"title": f"{g['name']} - LR wise", "sheet": "LR wise", "total": True, "heads": [("LR No.", 56, "t"), ("Date", 60, "d"), ("Bill No.", 64, "t"), ("Gaadi", 80, "t"), ("Kahan se - kahan", 170, "t"),
+            ("Rakam", 78, "r"), ("Mila", 78, "r"), ("Baaki", 78, "r")],
+            "rows": [[v["no"], v["date"] or "", v["bill"], _nm(v["r"].get("truck")).upper(), f"{_nm(v['r'].get('frm'))} - {_nm(v['r'].get('to'))}", v["due"], v["got"], v["baki"]]
+                     for v in sorted(g["lrs"], key=lambda v: (v["date"] or dt.date.min, v["no"]))]}
+
+def tbl_pays(fins):
+    return {"title": "Party Payment Entries", "total": True, "heads": [("Date", 60, "d"), ("Party", 180, "t"), ("Kiska", 130, "t"), ("Kaise", 56, "t"), ("Note", 150, "t"), ("Amount", 80, "r")],
+            "rows": [[_edate(e) or "", _nm(e.get("party")), fin_what(e), e.get("mode", ""), _nm(e.get("note")), _amt(e)] for e in fins if e["kind"] == "pay"]}
+
+def tbl_drivers(dr):
+    return {"title": "Driver Advance Report", "total": True, "heads": [("Driver", 170, "t"), ("Advance diya", 90, "r"), ("Kharcha (advance se)", 100, "r"), ("Salary (advance se)", 100, "r"), ("Lautaya", 80, "r"), ("Baaki", 90, "r")],
+            "rows": [[g["name"], g["adv"], g["exp"], g["sal"], g["ret"], g["baki"]] for g in dr]}
+
+def tbl_driver_led(g):
+    rows, bal = [], 0.0
+    for e in g["led"]:
+        a = _amt(e); up = e["kind"] == "dadv"; bal = round(bal + (a if up else -a), 2)
+        rows.append([_edate(e) or "", "Advance diya" if up else "Paisa lautaya" if e["kind"] == "dret" else exp_cat(e), _nm(e.get("truck")).upper(), _nm(e.get("note")), a if up else 0, 0 if up else a, bal])
+    return {"title": f"{g['name']} - poora hisab", "sheet": "Driver hisab", "total": True, "nosum": ("Bacha",), "heads": [("Date", 60, "d"), ("Kya", 150, "t"), ("Gaadi", 80, "t"), ("Note", 170, "t"), ("Diya", 80, "r"), ("Kata", 80, "r"), ("Bacha", 80, "r")], "rows": rows}
+
+def tbl_emi(er):
+    return {"title": "EMI aur Loan Report", "total": True, "nosum": ("Kul kist", "Bhari", "Bachi"), "heads": [("Gaadi", 80, "t"), ("Bank / Finance", 96, "t"), ("Loan rakam", 78, "r"), ("EMI", 64, "r"), ("Kul kist", 40, "n"), ("Bhari", 38, "n"), ("Bachi", 38, "n"),
+            ("Kul dena", 80, "r"), ("De chuke", 80, "r"), ("Baaki loan", 80, "r"), ("Agli EMI", 60, "d"), ("Aakhri EMI", 60, "d"), ("Late rakam", 70, "r")],
+            "rows": [[g["name"], g["bank"], g["loan"], g["emi"], g["n"], g["done"], g["left_n"], g["total"], g["paid"], g["left"], g["next"] or "", g["last"] or "", g["late"]] for g in er]}
+
+def fin_what(e):
+    if e["kind"] == "exp":
+        return exp_cat(e)
+    if e["kind"] == "pay":
+        return f"Bill {e['bill']}" if e.get("bill") else "LR " + ", ".join(e["lrs"]) if e.get("lrs") else "Purani baaki se"
+    return FIN_KINDS[e["kind"]]
+
+def period_pick(p, first=0):
+    """Samay chunein -> (kab se, kab tak) ya None"""
+    today = dt.date.today(); fy0 = today.year if today.month >= 4 else today.year - 1
+    mode = st.radio("Kis samay ka?", ["Is mahina", "Mahina chunein", "Financial year", "Apni dates"], index=first, horizontal=True, key=p + "mode")
+    if mode in ("Is mahina", "Mahina chunein"):
+        a = today.replace(day=1)
+        if mode == "Mahina chunein":
+            a = st.selectbox("Mahina", [_madd(a, -i) for i in range(36)], format_func=lambda x: x.strftime("%B %Y"), key=p + "month")
+        return a, _madd(a, 1) - dt.timedelta(days=1)
+    if mode == "Financial year":
+        y = st.selectbox("Financial year", [fy0 - k for k in range(5)], format_func=lambda y: f"{y}-{str(y + 1)[2:]}", key=p + "fy")
+        return dt.date(y, 4, 1), dt.date(y + 1, 3, 31)
+    c1, c2 = st.columns(2)
+    a = c1.date_input("Kab se", value=today.replace(day=1), format="DD-MM-YYYY", key=p + "from")
+    z = c2.date_input("Kab tak", value=today, format="DD-MM-YYYY", key=p + "to")
+    if z < a:
+        st.error("'Kab tak' ki date 'Kab se' ke baad honi chahiye."); return None
+    return a, z
+
+# --- Page: Kharcha / Payment bharna ---
+def _trip_pick(book, tk, cur, key):
+    """Gaadi ki kaunsi trip: LR no. lautata hai ('' = kisi ek trip ka nahi)"""
+    trs = sorted([t for t in book["trips"] if t["truck"] == tk and t["date"]], key=lambda t: t["date"], reverse=True)
+    lab = {t["lrs"][0]["no"]: f"{_dmy(t['date'])}  {t['route']}  (LR {t['nos']})" for t in trs}
+    now = next((t["lrs"][0]["no"] for t in trs if cur and _norm_no(cur) in [_norm_no(v["no"]) for v in t["lrs"]]), "")
+    opts = [""] + list(lab)
+    dflt = opts.index(now) if cur is not None else min(1, len(opts) - 1)
+    return st.selectbox("Kis trip ka", opts, index=dflt, key=key, format_func=lambda k: lab.get(k, "Kisi ek trip ka nahi (gaadi ka aam kharcha)"))
+
+def _name_pick(box, label, names, cur, key, new_label):
+    """List se chunein ya naya likhein"""
+    names = list(names); hit = next((i for i, n in enumerate(names) if _pkey(n) == _pkey(cur)), None) if cur else None
+    v = box.selectbox(label, names + ["➕ Naya"], index=hit if hit is not None else (None if names else 0), placeholder="Chunein", key=key)
+    return _nm(box.text_input(new_label, key=key + "_new")) if v == "➕ Naya" else _nm(v)
+
+def _truck_pick(trucks, cur, key, office=True):
+    opts = ([""] if office else []) + list(trucks) + ["+"]
+    v = st.selectbox("Gaadi", opts, index=opts.index(cur) if cur in opts else None, placeholder="Gaadi chunein", key=key,
+                     format_func=lambda k: OFFICE if k == "" else "➕ Nayi gaadi ka number" if k == "+" else trucks.get(k, k))
+    if v == "+":
+        n = _nm(st.text_input("Gaadi number", key=key + "_new", placeholder="jaise UP93AT1234")).upper()
+        return (truck_key(n), n) if truck_key(n) else (None, "")
+    return (v, trucks.get(v, "")) if v is not None else (None, "")
+
+def _fin_done(msg):
+    ss = st.session_state
+    ss["fin_msg"] = msg; ss["fin_edit"] = None; ss["fin_gen"] = ss.get("fin_gen", 0) + 1
+    st.rerun()
+
+def entry_page():
+    ss = st.session_state
+    st.subheader("💸 Kharcha / Payment")
+    if ss.get("fin_msg"):
+        st.success(ss.pop("fin_msg"))
+    got_ = _fin_load()
+    if not got_:
+        return
+    rows, fins, fleet = got_
+    trucks, drivers = all_trucks(rows, fins, fleet), all_drivers(rows, fins, fleet)
+    ed = next((e for e in fins if e["id"] == ss.get("fin_edit")), None)
+    g = f"fx{ss.get('fin_gen', 0)}_"
+    if ed:
+        kind = ed["kind"]
+        st.info(f"✏️ Entry badal rahe hain: {fmt_d(ed.get('date'))} | {FIN_KINDS[kind]} | ₹ {inr(_amt(ed))}")
+    else:
+        kind = st.radio("Kya likhna hai?", list(FIN_KINDS), horizontal=True, key="fin_kind", format_func=FIN_KINDS.get)
+    e0 = ed or {}
+    book = fin_book(rows, fins, skip=e0.get("id"))
+    c1, c2 = st.columns(2)
+    day = c1.date_input("Date", value=_edate(e0) or ss.get("fin_day") or dt.date.today(), format="DD-MM-YYYY", key=g + "date")
+    mode = c2.selectbox("Kaise", PAY_MODES, index=PAY_MODES.index(e0["mode"]) if e0.get("mode") in PAY_MODES else 0, key=g + "mode")
+    base = {"kind": kind, "date": str(day), "mode": mode}
+    if ed:
+        base.update(id=ed["id"], at=ed.get("at"))
+    new, err = [], ""
+    if kind == "exp":
+        tk, truck = _truck_pick(trucks, truck_key(e0.get("truck")) if ed else ss.get("fin_truck"), g + "truck")
+        if tk is None:
+            err = "Gaadi chunein."
+        trip = _trip_pick(book, tk, e0.get("trip_lr", "") if ed else None, g + f"trip_{tk}") if tk else ""
+        tdrv = next((t["driver"] for t in book["trips"] if trip and trip in [v["no"] for v in t["lrs"]]), "") or (fleet.get(tk) or {}).get("driver", "")
+        by = st.radio("Paisa kisne diya?", ["office", "driver"], index=1 if e0.get("by") == "driver" else 0, horizontal=True, key=g + "by",
+                      format_func={"office": "Office / malik ne", "driver": "Driver ne, apne advance se"}.get)
+        drv = _name_pick(st, "Driver", drivers, e0.get("driver") if ed else tdrv, g + f"drv_{tk}_{trip}", "Driver ka naam") if by == "driver" or (ed and ed.get("cat") == "Driver Salary") else (e0.get("driver") or tdrv)
+        if by == "driver" and not drv:
+            err = err or "Driver ka naam chunein."
+        base.update({"truck": truck, "trip_lr": trip, "by": by, "driver": drv})
+        if ed:
+            cat = st.selectbox("Kharcha", EXP_CATS, index=EXP_CATS.index(ed["cat"]) if ed.get("cat") in EXP_CATS else len(EXP_CATS) - 1, key=g + "cat")
+            c2n = st.text_input("Other kis cheez ka", value=ed.get("cat2", ""), key=g + "cat2") if cat == "Other" else ""
+            new.append({**base, "cat": cat, "cat2": _nm(c2n), "amount": st.number_input("Amount Rs.", min_value=0.0, value=_amt(ed), step=100.0, key=g + "amt")})
+            if by == "driver" and cat == "EMI":
+                err = err or "EMI driver ke advance se nahi jaati. 'Office / malik ne' chunein."
+        else:
+            st.caption("Jo kharcha hua sirf wahi bharein, baaki 0 rehne dein. Sab ek saath save hoga.")
+            vals = {}
+            for i, cat in enumerate(EXP_CATS):
+                if i % 2 == 0:
+                    cols = st.columns(2)   # har jodi alag line: mobile par bhi kram wahi rehta hai
+                vals[cat] = cols[i % 2].number_input(cat + " Rs.", min_value=0.0, value=None, step=100.0, key=g + "a_" + str(i), placeholder="0") or 0.0
+            c2n = st.text_input("Other kis cheez ka", key=g + "cat2", placeholder="jaise Parking, RTO") if vals["Other"] else ""
+            ej = next((x for x in emi_rows(fleet, fins, day) if truck_key(x["name"]) == tk), None)
+            if ej and ej["left"]:
+                st.caption(f"Is gaadi ki EMI ₹ {inr(ej['emi'])} hai, agli {_dmy(ej['next']) or '-'}, baaki loan ₹ {inr(ej['left'])}.")
+            for cat, a in vals.items():
+                if a > 0:
+                    x = {**base, "cat": cat, "amount": round(a, 2)}
+                    if cat == "Other":
+                        x["cat2"] = _nm(c2n)
+                    if cat == "EMI":      # EMI hamesha office se, kisi ek trip ki nahi
+                        x.update(by="office", trip_lr="")
+                    new.append(x)
+            tot = sum(x["amount"] for x in new)
+            if tot:
+                st.markdown(f"**Kul kharcha: ₹ {inr(tot)}**")
+            if vals["EMI"] and by == "driver":
+                st.caption("EMI office ke kharche mein jaayegi, driver ke advance se nahi kategi.")
+            if vals["EMI"] and tk == "":
+                err = err or "EMI ke liye gaadi chunein."
+        ph = "jaise pump ka naam, slip number"
+    elif kind == "pay":
+        pr = party_rows(book)
+        baki = {_pkey(x["name"]): x for x in pr}
+        names = [x["name"] for x in pr if not x["name"].startswith("(")]
+        opts = names + ["➕ Naya"]
+        cur = next((i for i, n in enumerate(names) if _pkey(n) == _pkey(e0.get("party"))), None) if ed else None
+        sel = st.selectbox("Kis party se", opts, index=cur, placeholder="Party chunein", key=g + "party",
+                           format_func=lambda n: n if n == "➕ Naya" else f"{n}  |  Baaki ₹ {inr(baki[_pkey(n)]['baki'])}")
+        party = _nm(st.text_input("Party ka naam", value=e0.get("party", ""), key=g + "party2")) if sel == "➕ Naya" else _nm(sel)
+        if not party:
+            err = "Party chunein."
+        pg = baki.get(_pkey(party)); full, lrs, bill = (pg or {}).get("baki", 0.0), [], ""
+        if pg:
+            by_no = {v["no"]: v for v in pg["lrs"]}
+            old = [str(x) for x in e0.get("lrs") or []]
+            o2 = [("", "")]
+            for inv in dict.fromkeys(v["bill"] for v in pg["lrs"] if v["bill"]):
+                if sum(book["lrs"][k]["baki"] for k in book["bills"][inv]) > 0 or e0.get("bill") == inv:
+                    o2.append(("bill", inv))
+            o2 += [("lr", v["no"]) for v in pg["lrs"] if v["baki"] > 0 or (v["no"] in old and not e0.get("bill"))]
+            was = ("bill", e0["bill"]) if e0.get("bill") else ("lr", old[0]) if old else ("", "")
+            bb = lambda x: full if not x[0] else sum(book["lrs"][k]["baki"] for k in book["bills"][x[1]]) if x[0] == "bill" else by_no[x[1]]["baki"]
+            on = st.selectbox("Kiska payment", o2, index=o2.index(was) if was in o2 else 0, key=g + "on_" + _pkey(party),
+                              format_func=lambda x: (f"Kisi ek ka nahi (sabse purani baaki pehle kategi)" if not x[0] else f"Bill {x[1]}" if x[0] == "bill" else f"LR {x[1]}  |  {_dmy(by_no[x[1]]['date'])}") + f"  |  Baaki ₹ {inr(bb(x))}")
+            full = round(bb(on), 2)
+            if on[0] == "bill":
+                bill, lrs = on[1], [book["lrs"][k]["no"] for k in book["bills"][on[1]]]
+            elif on[0] == "lr":
+                lrs = [on[1]]
+        amt = st.number_input("Kitna aaya Rs.", min_value=0.0, value=_amt(ed) if ed else None, step=100.0, placeholder="0", key=g + "amt") or 0.0
+        if pg and amt > full + .5:
+            st.warning(f"Baaki ₹ {inr(full)} hai, aap ₹ {inr(amt)} likh rahe hain. Zyada paisa is party ke doosre baaki LR mein, ya uske khaate mein jama rahega.")
+        new.append({**base, "party": party, "lrs": lrs, "bill": bill, "amount": round(amt, 2)})
+        ph = "jaise cheque number, UTR"
+    else:
+        drv = _name_pick(st, "Driver", drivers, e0.get("driver"), g + "drv", "Driver ka naam")
+        if not drv:
+            err = "Driver ka naam chunein."
+        db_ = next((x for x in driver_rows([e for e in fins if e["id"] != e0.get("id")]) if _pkey(x["name"]) == _pkey(drv)), None)
+        if db_:
+            st.caption(f"{db_['name']} ke paas abhi ₹ {inr(db_['baki'])} baaki hai." if db_["baki"] >= 0 else f"{db_['name']} ko abhi ₹ {inr(-db_['baki'])} dena hai.")
+        tk, truck = _truck_pick(trucks, truck_key(e0.get("truck")) if ed else "", g + "dtruck")
+        amt = st.number_input("Amount Rs.", min_value=0.0, value=_amt(ed) if ed else None, step=100.0, placeholder="0", key=g + "amt") or 0.0
+        if kind == "dadv":
+            st.caption("Advance khud kharcha nahi hai. Driver jab diesel, toll waghera ka hisab de to 'Gaadi ka kharcha' mein 'Driver ne, apne advance se' chunkar likhein.")
+        new.append({**base, "driver": drv, "truck": truck, "amount": round(amt, 2)})
+        ph = ""
+    note = _nm(st.text_input("Note", value=e0.get("note", ""), key=g + "note", placeholder=ph))
+    b1, b2 = st.columns(2)
+    if b1.button("💾 Entry badlein" if ed else "💾 Save karein", type="primary", use_container_width=True, key="fin_save_btn"):
+        new = [{**x, "note": note} for x in new if x["amount"] > 0]
+        if err or not new:
+            st.error(err or "Amount bharein.")
+        else:
+            try:
+                fin_save(*new)
+            except Exception as e:
+                st.error(f"Save nahi hua: {e}")
+            else:
+                ss["fin_day"] = day
+                if kind == "exp":
+                    ss["fin_truck"] = tk
+                _fin_done(f"{FIN_KINDS[kind]}: ₹ {inr(sum(x['amount'] for x in new))} save ho gaya.")
+    if ed and b2.button("✖️ Badalna chhodein", use_container_width=True, key="fin_cancel"):
+        _fin_done("")
+
+    st.divider()
+    st.markdown("**Likhi hui entries**")
+    if not fins:
+        st.caption("Abhi koi entry nahi hai."); return
+    f1, f2 = st.columns(2)
+    mo = f1.selectbox("Mahina", ["Sab"] + sorted({str(e.get("date"))[:7] for e in fins}, reverse=True), index=1, key="fin_lm",
+                      format_func=lambda m: m if m == "Sab" else dt.date.fromisoformat(m + "-01").strftime("%B %Y"))
+    ty = f2.selectbox("Kya", ["Sab"] + list(FIN_KINDS), key="fin_lt", format_func=lambda k: FIN_KINDS.get(k, k))
+    show = [e for e in reversed(fins) if (mo == "Sab" or str(e.get("date")).startswith(mo)) and ty in ("Sab", e["kind"])]
+    who = lambda e: _nm(e.get("party")) if e["kind"] == "pay" else _nm(e.get("driver")) if e["kind"] != "exp" else _nm(e.get("truck")).upper() or "Office"
+    st.dataframe(pd.DataFrame([{"Date": fmt_d(e.get("date")), "Kya": fin_what(e), "Gaadi / Party / Driver": who(e), "Amount": inr(_amt(e)), "Kaise": "Driver" if e.get("by") == "driver" else e.get("mode", ""), "Note": _nm(e.get("note"))} for e in show],
+                              columns=["Date", "Kya", "Gaadi / Party / Driver", "Amount", "Kaise", "Note"]), hide_index=True, use_container_width=True)
+    byid = {e["id"]: e for e in show}
+    pick = st.selectbox("Badalni ya hatani ho to entry chunein", list(byid), index=None, key=g + "pick", placeholder="Entry chunein",
+                        format_func=lambda i: f"{fmt_d(byid[i].get('date'))} | {fin_what(byid[i])} | {who(byid[i])} | ₹ {inr(_amt(byid[i]))}" if i in byid else str(i))
+    if pick in byid:
+        x1, x2 = st.columns(2)
+        if x1.button("✏️ Badlein", use_container_width=True, key="fin_ed"):
+            ss["fin_edit"] = pick; ss["fin_gen"] = ss.get("fin_gen", 0) + 1; st.rerun()
+        sure = x2.checkbox("Haan, ye entry hatani hai", key=f"fin_sure_{pick}")
+        if x2.button("🗑️ Delete", use_container_width=True, disabled=not sure, key="fin_del"):
+            try:
+                fin_delete(pick)
+            except Exception as e:
+                st.error(f"Delete nahi hua: {e}")
+            else:
+                _fin_done("Entry delete ho gayi.")
+
+# --- Page: apni gaadiyan aur EMI ---
+def fleet_page():
+    ss = st.session_state
+    st.subheader("🚚 Meri Gaadiyan / EMI")
+    if ss.get("fl_msg"):
+        st.success(ss.pop("fl_msg"))
+    got_ = _fin_load()
+    if not got_:
+        return
+    rows, fins, fleet = got_
+    def save(f, msg):
+        try:
+            kv_set(FLEET_KEY, json.dumps(f, ensure_ascii=False))
+        except Exception as e:
+            st.error(f"Save nahi hua: {e}"); return
+        ss["fl_msg"] = msg; ss["fl_gen"] = ss.get("fl_gen", 0) + 1; st.rerun()
+    g = f"fl{ss.get('fl_gen', 0)}_"
+    with st.expander("➕ Gaadiyan jodein (sab ek saath bhi)", expanded=not fleet):
+        extra = [n for k, n in all_trucks(rows, fins, {}).items() if k not in fleet]
+        frm = st.multiselect("LR mein aayi gaadiyan", extra, key=g + "from", placeholder="Apni gaadiyan chunein") if extra else []
+        txt = st.text_area("Ya gaadi number likhein, har line mein ek", key=g + "txt", placeholder="UP93AT1234\nGJ01AB5678")
+        if st.button("Jodein", type="primary", key="fl_add"):
+            f = dict(fleet); n0 = len(f)
+            for x in list(frm) + re.split(r"[\n,;]+", txt):
+                if truck_key(x) and truck_key(x) not in f:
+                    f[truck_key(x)] = {"name": _nm(x).upper()}
+            if len(f) == n0:
+                st.error("Koi nayi gaadi nahi mili. Number likhein ya chunein.")
+            else:
+                save(f, f"{len(f) - n0} gaadi jud gayi. Kul {len(f)}.")
+    if not fleet:
+        st.info("Apni gaadiyan jodein. Dashboard par sab ek saath dikhengi, jinki abhi koi LR na ho wo bhi."); return
+    st.markdown(f"**Kul {len(fleet)} gaadi**")
+    k = st.selectbox("Gaadi ki detail / EMI bharein", sorted(fleet), key="fl_pick", format_func=lambda k: fleet.get(k, {}).get("name", k))
+    f = fleet[k]; p = g + k + "_"
+    a, b = st.columns(2)
+    drv = a.text_input("Driver", value=f.get("driver", ""), key=p + "drv")
+    bank = b.text_input("Bank / Finance company", value=f.get("bank", ""), key=p + "bank")
+    loan = a.number_input("Loan ki rakam Rs.", min_value=0.0, value=num(f.get("loan")), step=10000.0, key=p + "loan")
+    emi = b.number_input("EMI Rs. (loan na ho to 0)", min_value=0.0, value=num(f.get("emi")), step=500.0, key=p + "emi")
+    kist = a.number_input("Kul kitni kist", min_value=0, max_value=360, value=int(num(f.get("kist"))), key=p + "kist")
+    pehle = b.number_input("Kitni kist pehle bhar chuke", min_value=0, max_value=360, value=int(num(f.get("pehle"))), key=p + "pehle",
+                           help="Sirf wo kist jo is software mein 'EMI' kharche ke roop mein nahi likhi hai.")
+    first = a.date_input("Pehli EMI ki date", value=_edate({"date": f.get("first")}), min_value=dt.date(2010, 1, 1), max_value=dt.date(2045, 12, 31), format="DD-MM-YYYY", key=p + "first")
+    if st.button("💾 Save", type="primary", use_container_width=True, key="fl_save"):
+        if emi and (not kist or not first):
+            st.error("EMI ke saath kul kist aur pehli EMI ki date bhi bharein.")
+        elif pehle > kist:
+            st.error("Bhari hui kist, kul kist se zyada nahi ho sakti.")
+        else:
+            save({**fleet, k: {**f, "driver": _nm(drv), "bank": _nm(bank), "loan": loan, "emi": emi, "kist": kist, "pehle": pehle, "first": str(first or "")}}, f"{f.get('name', k)} save ho gayi.")
+    er = emi_rows(fleet, fins)
+    if er:
+        st.markdown("**Sabhi gaadiyon ki EMI**"); show_table(tbl_emi(er), key="fl_tbl")
+    with st.expander("🗑️ Gaadi list se hatayein"):
+        st.caption("Sirf list aur EMI ki detail hatti hai. LR aur kharche rehte hain.")
+        sure = st.checkbox(f"Haan, {f.get('name', k)} hatani hai", key=p + "sure")
+        if st.button("🗑️ Hatayein", disabled=not sure, key="fl_del"):
+            save({x: v for x, v in fleet.items() if x != k}, f"{f.get('name', k)} list se hat gayi.")
+
+# --- Page: Dashboard ---
+def _bars(tw):
+    """Net profit ki bar: fayda neela, nuksaan laal"""
+    import altair as alt
+    df = pd.DataFrame([{"Gaadi": g["name"], "Net Profit": g["profit"], "Kamai": g["income"], "Kharcha": g["exp"], "x": "Nuksaan" if g["profit"] < 0 else "Fayda"} for g in tw])
+    st.altair_chart(alt.Chart(df).mark_bar(cornerRadiusEnd=3, height=16).encode(
+        x=alt.X("Net Profit:Q", title="Net Profit (Rs)", axis=alt.Axis(format="~s")), y=alt.Y("Gaadi:N", sort="-x", title=None, axis=alt.Axis(labelLimit=150)),
+        color=alt.Color("x:N", scale=alt.Scale(domain=["Fayda", "Nuksaan"], range=["#2a78d6", "#d03b3b"]), legend=alt.Legend(title=None, orient="top")),
+        tooltip=["Gaadi", alt.Tooltip("Kamai:Q", format=",.2f"), alt.Tooltip("Kharcha:Q", format=",.2f"), alt.Tooltip("Net Profit:Q", format=",.2f")]).properties(height=max(90, 28 * len(df) + 60)), use_container_width=True)
+
+NOTE_CALC = "Kamai = LR ka Freight + Labour (bill bana ho to bill ki rakam). Net Profit = Kamai - Kharcha. Trip ka kharcha us trip ki date mein gina jaata hai."
+
+def dashboard_page():
+    st.subheader("📈 Dashboard")
+    p = period_pick("ds_")
+    got_ = _fin_load() if p else None
+    if not got_:
+        return
+    (a, z), (rows, fins, fleet) = p, got_
+    book = fin_book(rows, fins); tw = truck_wise(book, a, z, all_trucks(rows, fins, fleet))
+    # apni gaadi hamesha; baaki tabhi jab is samay mein kuch hua ho
+    tw = [g for g in tw if g["key"] in fleet or g["trips"] or g["exp"]]
+    s = fin_slice(book, a, z)["sum"]; period = f"{_dmy(a)} to {_dmy(z)}"
+    m = st.columns(3)
+    m[0].metric("Kul Kamai", f"₹ {inr(s['income'])}"); m[1].metric("Kul Kharcha", f"₹ {inr(s['exp'])}")
+    m[2].metric("Net Profit" if s["profit"] >= 0 else "Nuksaan", f"₹ {inr(abs(s['profit']))}")
+    st.caption(f"{period}  |  {NOTE_CALC}")
+    er = emi_rows(fleet, fins); late = [x for x in er if x["late"] > 0]
+    if late:
+        st.warning("EMI baaki hai: " + ", ".join(f"{x['name']} (₹ {inr(x['late'])})" for x in late))
+    pr, dr = party_rows(book), driver_rows(fins)
+    n = st.columns(3)
+    n[0].metric("Party se lena (aaj tak)", f"₹ {inr(sum(x['baki'] for x in pr))}"); n[1].metric("Drivers ke paas", f"₹ {inr(sum(x['baki'] for x in dr))}")
+    n[2].metric("Baaki loan", f"₹ {inr(sum(x['left'] for x in er))}")
+    if not tw:
+        st.info("Is samay mein koi LR ya kharcha nahi hai. '🚚 Meri Gaadiyan / EMI' mein apni gaadiyan jod lein."); return
+    if not fleet:
+        st.caption("Apni saari gaadiyan yahan hamesha dekhne ke liye '🚚 Meri Gaadiyan / EMI' mein unke number jodein.")
+    real = [g for g in tw if g["key"] and (g["trips"] or g["exp"])]
+    if real:
+        best, worst = max(real, key=lambda g: g["profit"]), min(real, key=lambda g: g["profit"])
+        st.markdown(f"**Sabse zyada kamane wali:** {best['name']} (₹ {inr(best['profit'])})" + (f"  \n**Sabse zyada nuksaan:** {worst['name']} (₹ {inr(-worst['profit'])})" if worst["profit"] < 0 else ""))
+        _bars([g for g in tw if g["trips"] or g["exp"]])
+    t = {"title": "Sabhi gaadiyon ki report", "total": True, "heads": [("Gaadi", 120, "t"), ("Trip", 40, "n"), ("Kul Kamai", 90, "r"), ("Kul Kharcha", 90, "r"), ("Net Profit", 90, "r"), ("Loss", 80, "r"), ("Party se baaki", 90, "r")],
+         "rows": [[g["name"], g["trips"], g["income"], g["exp"], max(g["profit"], 0), max(-g["profit"], 0), g["baki"]] for g in sorted(tw, key=lambda g: (g["key"] == "", -g["profit"]))]}
+    show_table(t, key="ds_tbl")
+    fin_out("Dashboard - Sabhi gaadiyan", period, [t, {**tbl_trucks(tw), "title": "Kharcha kis cheez mein"}], (("Kul Kamai", s["income"]), ("Kul Kharcha", s["exp"]), ("Net Profit / Loss", s["profit"])), "ds")
+
+# --- Page: 6 report ---
+def hisab_page():
+    st.subheader("💰 Hisab Reports")
+    R = ["Truck Wise", "Monthly Profit & Loss", "Trip Wise", "Party Payment", "Driver Advance", "EMI / Loan"]
+    w = st.selectbox("Kaunsi report?", R, key="hs_which")
+    p = period_pick("hs_", 0) if w in ("Truck Wise", "Trip Wise") else None
+    if w in ("Truck Wise", "Trip Wise") and not p:
+        return
+    got_ = _fin_load()
+    if not got_:
+        return
+    rows, fins, fleet = got_
+    book = fin_book(rows, fins); trucks = all_trucks(rows, fins, fleet); today = "Aaj tak (" + _dmy(dt.date.today()) + ")"
+    mets = lambda s: (("Kul Kamai", s["income"]), ("Kul Kharcha", s["exp"]), ("Net Profit" if s["profit"] >= 0 else "Nuksaan", s["profit"]))
+    def cards(ms):
+        for c, (n, v) in zip(st.columns(len(ms)), ms):
+            c.metric(n, f"₹ {inr(v)}")
+    if w in ("Truck Wise", "Trip Wise"):
+        a, z = p; period = f"{_dmy(a)} to {_dmy(z)}"
+        tk = st.selectbox("Gaadi", ["*"] + list(trucks), key="hs_truck", format_func=lambda k: "Sabhi gaadiyan" if k == "*" else trucks.get(k, k))
+        sl = fin_slice(book, a, z, None if tk == "*" else tk); ms = mets(sl["sum"]); cards(ms); st.caption(NOTE_CALC)
+        name = "" if tk == "*" else " - " + trucks[tk]
+        if w == "Truck Wise" and tk == "*":
+            ts = [tbl_trucks([g for g in truck_wise(book, a, z, trucks) if g["key"] in fleet or g["trips"] or g["exp"]])]
+        elif w == "Truck Wise":
+            ts = [{"title": "Kharcha kis cheez mein", "total": True, "heads": [("Kharcha", 200, "t"), ("Amount", 90, "r")], "rows": [[c, v] for c, v in cat_sum(sl).items() if v]}, tbl_trips(sl["trips"]), tbl_exps(sl["exps"])]
+        else:
+            ts = [tbl_trips(sl["trips"])]
+            if sl["loose"]:
+                st.caption(f"Isme ₹ {inr(sl['sum']['loose'])} ka kharcha kisi ek trip ka nahi hai (jaise EMI, insurance), wo neeche alag dikhega.")
+                ts.append({**tbl_exps([(e, None) for e in sl["loose"]]), "title": "Trip ke alawa kharcha"})
+        for i, t in enumerate(ts):
+            st.markdown(f"**{t['title']}**"); show_table(t, key=f"hs_t{i}")
+        if w == "Trip Wise" and any(t["exp"] for t in sl["trips"]):
+            trs = [t for t in sl["trips"] if t["exp"]]
+            i = st.selectbox("Kisi trip ka kharcha khol kar dekhein", range(len(trs)), index=None, placeholder="Trip chunein", key="hs_trip",
+                             format_func=lambda i: f"{_dmy(trs[i]['date'])} | {trs[i]['name']} | {trs[i]['route']}" if i < len(trs) else "")
+            if i is not None and i < len(trs):
+                show_table(tbl_exps([(e, None) for e in trs[i]["exp"]]), key="hs_tx")
+        fin_out(w + " Report" + name, period, ts, ms, "hs"); return
+    if w == "Monthly Profit & Loss":
+        today_ = dt.date.today(); fy0 = today_.year if today_.month >= 4 else today_.year - 1
+        y = st.selectbox("Financial year", [fy0 - k for k in range(5)], format_func=lambda y: f"{y}-{str(y + 1)[2:]}", key="hs_fy")
+        a, z = dt.date(y, 4, 1), dt.date(y + 1, 3, 31)
+        mr = [g for g in month_rows(book, a, z) if g["m"] <= today_ or g["income"] or g["exp"]]
+        s = fin_slice(book, a, z)["sum"]; ms = mets(s); cards(ms); st.caption(NOTE_CALC)
+        t = tbl_months(mr); show_table(t, key="hs_m"); fin_out("Monthly Profit and Loss", f"{y}-{str(y + 1)[2:]}", [t], ms, "hs"); return
+    if w == "Party Payment":
+        pr = party_rows(book)
+        if not pr:
+            st.info("Abhi koi LR nahi hai."); return
+        only = st.checkbox("Sirf jinse paisa baaki hai", value=True, key="hs_only")
+        sh = [g for g in pr if g["baki"] > 0] if only else pr
+        cards((("Kul rakam", sum(g["due"] for g in pr)), ("Mil chuka", sum(g["got"] for g in pr)), ("Baaki", sum(g["baki"] for g in pr))))
+        st.caption("Party: bill bana ho to bill wali party, To Pay LR mein consignee, baaki mein consignor. LR ka advance aur 'Paid' LR mila hua gina jaata hai.")
+        ts = [tbl_parties(sh)]; show_table(ts[0], key="hs_p")
+        i = st.selectbox("Ek party ka poora hisab", [g["name"] for g in pr], index=None, placeholder="Party chunein", key="hs_party")
+        g = next((g for g in pr if g["name"] == i), None)
+        if g:
+            ts = [tbl_party_lrs(g), {**tbl_pays([e for e in fins if e["kind"] == "pay" and (_pkey(e.get("party")) == _pkey(i))]), "title": "Aaye hue payment"}]
+            for j, t in enumerate(ts):
+                st.markdown(f"**{t['title']}**"); show_table(t, key=f"hs_pp{j}")
+            if g["extra"]:
+                st.caption(f"₹ {inr(g['extra'])} zyada jama hai, agle LR mein apne aap katega.")
+        fin_out("Party Payment" + (f" - {i}" if g else ""), today, ts, (("Kul rakam", g["due"]), ("Mil chuka", g["got"]), ("Baaki", g["baki"])) if g else (), "hs"); return
+    if w == "Driver Advance":
+        dr = driver_rows(fins)
+        if not dr:
+            st.info("Abhi kisi driver ko advance nahi likha. '💸 Kharcha / Payment' > 'Driver ko advance diya' se likhein."); return
+        ts = [tbl_drivers(dr)]; show_table(ts[0], key="hs_d")
+        st.caption("Baaki = advance - advance se kiya kharcha - advance mein kati salary - lautaya paisa. Minus (-) ka matlab driver ko itna dena hai.")
+        i = st.selectbox("Ek driver ka poora hisab", [g["name"] for g in dr], index=None, placeholder="Driver chunein", key="hs_drv")
+        g = next((g for g in dr if g["name"] == i), None)
+        if g:
+            ts = [tbl_driver_led(g)]; show_table(ts[0], key="hs_dl")
+        fin_out("Driver Advance" + (f" - {i}" if g else ""), today, ts, (("Advance diya", g["adv"]), ("Kata / lautaya", round(g["exp"] + g["sal"] + g["ret"], 2)), ("Baaki", g["baki"])) if g else (), "hs"); return
+    er = emi_rows(fleet, fins)
+    if not er:
+        st.info("Kisi gaadi ki EMI nahi bhari. '🚚 Meri Gaadiyan / EMI' mein bharein."); return
+    ms = (("De chuke", sum(g["paid"] for g in er)), ("Baaki loan", sum(g["left"] for g in er)), ("Late rakam", sum(g["late"] for g in er)))
+    cards(ms); show_table(tbl_emi(er), key="hs_e")
+    st.caption("Baaki loan = bachi hui kist x EMI (byaj sahit), bank ka foreclosure amount alag ho sakta hai. EMI bharne par '💸 Kharcha / Payment' mein us gaadi ki EMI likhein, yahan apne aap ghat jaayegi.")
+    fin_out("EMI aur Loan Report", today, [tbl_emi(er)], ms, "hs")
+
 # ---------- 💾 Backup / Restore (saara data ek file mein; password kabhi file mein nahi jaata) ----------
 _BK_SKIP_KEYS = {PW_ROW, "APP_PASSWORD_HASH"}
 
@@ -4013,6 +4860,8 @@ def backup_make():
                                     "updated": r.get("updated") or r.get("created") or ""})
     with db() as c:   # Company Details aur baaki settings (laptop) waghera
         for k, v in c.execute("select k, v from settings"):
+            if sb and k.startswith((FIN_PRE, FLEET_KEY)):
+                continue   # online ho to hisab upar aa chuka; laptop ki purani copy se hati hui entry wapas na aaye
             if k not in _BK_SKIP_KEYS:
                 out["settings"][k] = v
         out["parties"] = [r[0] for r in c.execute("select name from parties")]
@@ -4044,6 +4893,20 @@ def backup_excel(bk):
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
         pd.DataFrame(lrs or [{"LR No": ""}]).to_excel(w, sheet_name="LR", index=False)
         pd.DataFrame(bills or [{"Bill No": ""}]).to_excel(w, sheet_name="Bills", index=False)
+        kv = [(x["lr_no"], x["data"]) for x in bk["rows"]] + list((bk.get("settings") or {}).items())
+        fins = _fin_parse(dict(kv).items())
+        try:
+            fleet = json.loads(dict(kv).get(FLEET_KEY) or "{}")
+        except ValueError:
+            fleet = {}
+        full = [_from_row({"data": x["data"], "updated": x.get("updated")}) for x in bk["rows"] if not str(x["lr_no"]).startswith("__")]
+        if fins or fleet:
+            book = fin_book(full, fins); al = fin_slice(book)
+            ds = [d_ for d_ in [t["date"] for t in al["trips"]] + [_edate(e) for e in fins] if d_]
+            tables_to_wb(w.book, [tbl_exps(al["exps"]), tbl_pays(fins), tbl_parties(party_rows(book)), tbl_drivers(driver_rows(fins)), tbl_emi(emi_rows(fleet, fins)),
+                                  {"title": "Meri Gaadiyan", "heads": [("Gaadi", 90, "t"), ("Driver", 120, "t")], "rows": [[f.get("name", k), f.get("driver", "")] for k, f in sorted(fleet.items())]},
+                                  tbl_trucks(truck_wise(book, None, None, all_trucks(full, fins, fleet))), tbl_trips(al["trips"])]
+                         + ([tbl_months(month_rows(book, min(ds), max(ds)))] if ds else []))
     return buf.getvalue(), len(lrs), len(bills)
 
 def backup_restore(bk):
@@ -4058,6 +4921,9 @@ def backup_restore(bk):
             r = requests.post(sb[0] + "/rest/v1/" + TABLE + "?on_conflict=lr_no", headers=h, timeout=60, json=part)
             _chk(r)
         _lr_cache().clear()
+        loc = [(k, v) for k, v in (bk.get("settings") or {}).items() if k.startswith(FIN_PRE)]
+        for i in range(0, len(loc), 500):
+            _fin_put(loc[i:i + 500])
     else:
         now = dt.datetime.now().isoformat(timespec="seconds")
         with db() as c:
@@ -4081,7 +4947,7 @@ def backup_restore(bk):
     # laptop aur online ke beech: Company Details, Parties aur Register dono taraf sahi jagah jaayein
     sett = {k: v for k, v in (bk.get("settings") or {}).items() if k not in _BK_SKIP_KEYS}
     if sb and not any(x["lr_no"] == "__COMPANY__" for x in rows):
-        for k in [k for k in sett if k.startswith("__")]:
+        for k in [k for k in sett if k.startswith("__") and not k.startswith(FIN_PRE)]:
             kv_set(k, sett[k])
         comp = {k: v for k, v in sett.items() if not k.startswith("__") and k != "LR_COPY_MODE"}
         if comp:
@@ -4122,7 +4988,7 @@ def backup_page():
         a, b_ = st.columns(2)
         a.download_button("⬇️ Poora Backup (.json) – restore ke liye", js, f"JARL_Backup_{stamp}.json", "application/json",
                           use_container_width=True, key="bk_dl_json")
-        b_.download_button("⬇️ Excel (LR + Bills) – dekhne ke liye", xl, f"JARL_Data_{stamp}.xlsx",
+        b_.download_button("⬇️ Excel (LR, Bills, Hisab) – dekhne ke liye", xl, f"JARL_Data_{stamp}.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="bk_dl_xl")
         st.caption("🔒 Password backup file mein nahi jaata. JSON file sambhal kar rakhein, isme aapka poora data hai.")
     st.divider()
@@ -4307,7 +5173,7 @@ login_gate()
 init()   # yahan, taaki saare helper functions pehle ban chuke hon (warna agla LR number galat aata tha)
 st.title("🚚 Bolkar LR Bharein")
 st.caption(comp_full())
-MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
+MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "📈 Dashboard", "💸 Kharcha / Payment", "💰 Hisab Reports", "🚚 Meri Gaadiyan / EMI", "Company Details", "💾 Backup", "🔐 Password"]
 if st.session_state.get("_open_bill_next"):
     open_bill_cb(st.session_state.pop("_open_bill_next"))
 page = st.radio("Menu", MENU, horizontal=True, key="page", label_visibility="collapsed")
@@ -4354,6 +5220,18 @@ if page == "🚛 Truck Report":
 
 if page == "📊 Reports":
     reports_page()
+
+if page == "📈 Dashboard":
+    dashboard_page()
+
+if page == "💸 Kharcha / Payment":
+    entry_page()
+
+if page == "💰 Hisab Reports":
+    hisab_page()
+
+if page == "🚚 Meri Gaadiyan / EMI":
+    fleet_page()
 
 if page == "💾 Backup":
     backup_page()

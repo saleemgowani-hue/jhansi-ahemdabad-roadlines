@@ -30,6 +30,14 @@ TRUCK REPORT
 - Menu > Truck Report. Truck number chunein: us gaadi mein lade saare LR dikhenge. PDF, Excel aur Print teeno hain.
 - Driver ko deni ho to "Bhada / amount" ka tick hata dein.
 
+HISAB (kharcha, profit, EMI)
+- Sabse pehle Menu > Meri Gaadiyan / EMI: apni saari gaadiyon ke number ek saath jodein. Loan ho to EMI, kul kist, pehli EMI ki date aur pehle bhari kist bharein.
+- Kharcha / Payment: gaadi aur trip chunkar Diesel, Toll, Salary, EMI waghera ek saath bharein. Party ka payment aur driver ka advance bhi yahin likhein.
+- Driver ko diya advance khud kharcha nahi hai. Driver hisab de to kharcha "Driver ne, apne advance se" chunkar likhein. Baaki = advance - kharcha - salary - lautaya.
+- Trip = ek gaadi ki ek din ki saari LR. Kamai = Freight + Labour (bill bana ho to bill ki rakam). Net Profit = Kamai - Kharcha.
+- Dashboard: sabhi gaadiyan ek saath. Hisab Reports: Truck Wise, Monthly Profit & Loss, Trip Wise, Party Payment, Driver Advance, EMI / Loan (PDF, Excel, Print).
+- Backup ki Excel aur JSON dono mein ye saara hisab aata hai.
+
 BAAKI
 - Saved LR / Saved Bills: list mein line par click karein, phir Edit, PDF ya Print.
 - Delete: Saved LR / Saved Bills mein chunkar neeche "delete karein" kholein, tick karein, phir Delete. Bill mein juda LR
