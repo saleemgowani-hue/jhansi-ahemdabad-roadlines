@@ -3213,6 +3213,7 @@ def _pt_load_cb():
     k = ss.get("pt_pick")
     p = bill_parties().get(k) if k and k != "__new__" else None
     ss["pt_name"] = (p or {}).get("name", ""); ss["pt_gstin"] = (p or {}).get("gstin", "")
+    ss["pt_mob"] = (p or {}).get("mob", "")
     ss["pt_addr"] = (p or {}).get("addr", ""); ss["pt_tax"] = tax_mode((p or {}).get("tax"))
 
 def _pt_save_cb():
@@ -3230,6 +3231,7 @@ def _pt_save_cb():
         code = state_of(g)[0]
         prev = bill_parties().get(_pkey(nm), {})
         bill_party_save(nm, str(ss.get("pt_addr", "")).strip(), g, code if code in GST_STATES else prev.get("state", ""), ss.get("pt_tax", "NONE"))
+        party_mob_save(nm, str(ss.get("pt_mob", "")).strip())
         ss["ptmsg"] = ("success", f"Party '{nm}' save ho gayi. Ab LR aur Bill mein iska GSTIN/address apne aap aayega.")
         ss["pt_pick"] = _pkey(nm)
     except Exception as e:
@@ -3259,7 +3261,7 @@ def parties_page():
     q = st.text_input("🔍 Party dhoondhein", key="pt_q").strip().lower()
     shown = [k for k in keys if not q or q in (parties[k].get("name", "") + " " + parties[k].get("gstin", "")).lower()]
     if shown:
-        st.dataframe(pd.DataFrame([{"Party": parties[k].get("name", k), "GSTIN": parties[k].get("gstin", ""),
+        st.dataframe(pd.DataFrame([{"Party": parties[k].get("name", k), "GSTIN": parties[k].get("gstin", ""), "Mobile": parties[k].get("mob", ""),
                                     "State": GST_STATES.get(parties[k].get("state", ""), ""),
                                     "Address": str(parties[k].get("addr", "")).replace("\n", ", "),
                                     "Bill GST": TAX_OPTS.get(tax_mode(parties[k].get("tax")), "")} for k in shown]),
@@ -3268,7 +3270,7 @@ def parties_page():
     opts = ["__new__"] + keys
     if ss.get("pt_pick") not in opts:
         ss["pt_pick"] = "__new__"; _pt_load_cb()
-    for k_ in ("pt_name", "pt_gstin", "pt_addr"):
+    for k_ in ("pt_name", "pt_gstin", "pt_addr", "pt_mob"):
         ss.setdefault(k_, "")
     ss.setdefault("pt_tax", "NONE")
     st.selectbox("Nayi party jodein ya purani badlein", opts, key="pt_pick", on_change=_pt_load_cb,
@@ -3277,6 +3279,7 @@ def parties_page():
         a, b = st.columns(2)
         a.text_input("Party ka naam", key="pt_name")
         b.text_input("GSTIN", key="pt_gstin", placeholder="na ho to khaali")
+        st.text_input("Mobile (WhatsApp) - ledger bhejne ke liye", key="pt_mob")
         st.text_area("Address (bill par chhapega)", key="pt_addr", height=80)
         st.radio("Bill mein GST", list(TAX_OPTS), key="pt_tax", format_func=lambda k: TAX_OPTS[k], horizontal=True)
         st.form_submit_button("💾 Party save karein", type="primary", use_container_width=True, on_click=_pt_save_cb)
@@ -3995,7 +3998,7 @@ FIN_PRE = "__FIN__"      # har entry apni alag row mein: do log ek saath bharein
 FLEET_KEY = "__FLEET__"  # apni gaadiyan aur unki EMI
 EXP_CATS = ["Diesel", "Toll Tax / FASTag", "Driver Salary", "Driver Kharcha", "Repairing & Maintenance", "Tyre", "Insurance", "EMI", "Other"]
 PAY_MODES = ["Cash", "UPI", "Bank", "Cheque"]
-FIN_KINDS = {"exp": "Gaadi ka kharcha", "pay": "Party se payment aaya", "dadv": "Driver ko advance diya", "dret": "Driver ne paisa lautaya"}
+FIN_KINDS = {"exp": "Gaadi ka kharcha", "pay": "Party se payment aaya", "due": "Party ka purana bakaya", "dadv": "Driver ko advance diya", "dret": "Driver ne paisa lautaya"}
 NO_TRUCK = "(gaadi no. nahi)"
 OFFICE = "Office / bina gaadi"
 
@@ -4112,7 +4115,7 @@ def fin_book(rows, fins, skip=None):
                 lrs[k]["income"] = round(a, 2); lrs[k]["due"] = round(a * (grand / taxable if taxable else 1), 2)
             lrs[k]["party"] = lr_party(lrs[k]["r"], b); lrs[k]["bill"] = inv
             bills.setdefault(inv, []).append(k)
-    pool, names = {}, {}
+    pool, names, credits, old = {}, {}, [], {}
     def jama(party, a):
         if a > 0:
             names.setdefault(_pkey(party), party); pool[_pkey(party)] = round(pool.get(_pkey(party), 0) + a, 2)
@@ -4122,6 +4125,10 @@ def fin_book(rows, fins, skip=None):
         v["got"] = v["due"] if v["r"].get("ftype") == "Paid" else min(adv, v["due"])
         if v["r"].get("ftype") != "Paid":
             jama(v["party"], round(adv - v["got"], 2))
+    olds = [e for e in fins if e["kind"] == "due" and _pkey(e.get("party"))]
+    for e in olds:   # software se pehle ka baaki
+        names.setdefault(_pkey(e["party"]), _nm(e["party"]))
+        g = old.setdefault(_pkey(e["party"]), {"due": 0.0, "got": 0.0}); g["due"] = round(g["due"] + _amt(e), 2)
     for e in fins:
         if e["kind"] != "pay":
             continue
@@ -4131,7 +4138,12 @@ def fin_book(rows, fins, skip=None):
                 a = min(left, round(lrs[k]["due"] - lrs[k]["got"], 2)); party = lrs[k]["party"]
                 if a > 0:
                     lrs[k]["got"] = round(lrs[k]["got"] + a, 2); left = round(left - a, 2)
+                    credits.append((_pkey(party), e, a))
         jama(party or "(party nahi likhi)", left)
+        if left > 0:
+            credits.append((_pkey(party or "(party nahi likhi)"), e, left))
+    for p, g in old.items():   # khula payment pehle purane bakaye mein
+        g["got"] = min(pool.get(p, 0), g["due"]); pool[p] = round(pool.get(p, 0) - g["got"], 2)
     for v in sorted(lrs.values(), key=lambda v: (v["date"] or dt.date.min, v["no"])):
         p = _pkey(v["party"]); a = min(pool.get(p, 0), round(v["due"] - v["got"], 2))
         if a > 0:
@@ -4156,7 +4168,7 @@ def fin_book(rows, fins, skip=None):
             t[f] = round(sum(v[f] for v in t["lrs"]), 2)
         t["cost"] = round(sum(_amt(e) for e in t["exp"]), 2); t["profit"] = round(t["income"] - t["cost"], 2)
     return {"lrs": lrs, "bills": bills, "trips": sorted(trips.values(), key=lambda t: (t["date"] or dt.date.min, t["truck"])),
-            "loose": loose, "extra": {p: a for p, a in pool.items() if a > 0}, "names": names}
+            "loose": loose, "extra": {p: a for p, a in pool.items() if a > 0}, "names": names, "old": old, "olds": olds, "credits": credits}
 
 def fin_slice(book, a=None, z=None, truck=None):
     """Samay (aur gaadi) ka hisab. Trip ka kharcha trip ki date mein, baaki kharcha apni date mein."""
@@ -4244,6 +4256,9 @@ def party_rows(book):
         g["n"] += 1; g["lrs"].append(v)
         for f in ("due", "got", "baki"):
             g[f] = round(g[f] + v[f], 2)
+    for p, o in book["old"].items():
+        g = out.setdefault(p, {"name": book["names"][p], "n": 0, "due": 0.0, "got": 0.0, "baki": 0.0, "extra": 0.0, "lrs": []})
+        g["old"] = o; g["due"] = round(g["due"] + o["due"], 2); g["got"] = round(g["got"] + o["got"], 2); g["baki"] = round(g["baki"] + o["due"] - o["got"], 2)
     for p, a in book["extra"].items():
         g = out.setdefault(p, {"name": book["names"][p], "n": 0, "due": 0.0, "got": 0.0, "baki": 0.0, "extra": 0.0, "lrs": []})
         g["extra"] = a; g["got"] = round(g["got"] + a, 2)
@@ -4400,7 +4415,8 @@ def tbl_parties(pr):
 def tbl_party_lrs(g):
     return {"title": f"{g['name']} - LR wise", "sheet": "LR wise", "total": True, "heads": [("LR No.", 56, "t"), ("Date", 60, "d"), ("Bill No.", 64, "t"), ("Gaadi", 80, "t"), ("Kahan se - kahan", 170, "t"),
             ("Rakam", 78, "r"), ("Mila", 78, "r"), ("Baaki", 78, "r")],
-            "rows": [[v["no"], v["date"] or "", v["bill"], _nm(v["r"].get("truck")).upper(), f"{_nm(v['r'].get('frm'))} - {_nm(v['r'].get('to'))}", v["due"], v["got"], v["baki"]]
+            "rows": ([["", "", "", "", "Purana bakaya", g["old"]["due"], g["old"]["got"], round(g["old"]["due"] - g["old"]["got"], 2)]] if g.get("old") else []) +
+                    [[v["no"], v["date"] or "", v["bill"], _nm(v["r"].get("truck")).upper(), f"{_nm(v['r'].get('frm'))} - {_nm(v['r'].get('to'))}", v["due"], v["got"], v["baki"]]
                      for v in sorted(g["lrs"], key=lambda v: (v["date"] or dt.date.min, v["no"]))]}
 
 def tbl_pays(fins):
@@ -4584,6 +4600,15 @@ def entry_page():
             st.warning(f"Baaki ₹ {inr(full)} hai, aap ₹ {inr(amt)} likh rahe hain. Zyada paisa is party ke doosre baaki LR mein, ya uske khaate mein jama rahega.")
         new.append({**base, "party": party, "lrs": lrs, "bill": bill, "amount": round(amt, 2)})
         ph = "jaise cheque number, UTR"
+    elif kind == "due":
+        party = _name_pick(st, "Kis party ka", [x["name"] for x in party_rows(book) if not x["name"].startswith("(")], e0.get("party"), g + "party", "Party ka naam")
+        if not party:
+            err = "Party chunein."
+        st.caption("Software shuru karne se pehle jo paisa party se lena baaki tha, wo ek baar yahan likhein. Date wahi rakhein jis din tak ka baaki hai.")
+        amt = st.number_input("Kitna baaki tha Rs.", min_value=0.0, value=_amt(ed) if ed else None, step=100.0, placeholder="0", key=g + "amt") or 0.0
+        base["mode"] = ""
+        new.append({**base, "party": party, "amount": round(amt, 2)})
+        ph = "jaise purani book ka page"
     else:
         drv = _name_pick(st, "Driver", drivers, e0.get("driver"), g + "drv", "Driver ka naam")
         if not drv:
@@ -4625,7 +4650,7 @@ def entry_page():
                       format_func=lambda m: m if m == "Sab" else dt.date.fromisoformat(m + "-01").strftime("%B %Y"))
     ty = f2.selectbox("Kya", ["Sab"] + list(FIN_KINDS), key="fin_lt", format_func=lambda k: FIN_KINDS.get(k, k))
     show = [e for e in reversed(fins) if (mo == "Sab" or str(e.get("date")).startswith(mo)) and ty in ("Sab", e["kind"])]
-    who = lambda e: _nm(e.get("party")) if e["kind"] == "pay" else _nm(e.get("driver")) if e["kind"] != "exp" else _nm(e.get("truck")).upper() or "Office"
+    who = lambda e: _nm(e.get("party")) if e["kind"] in ("pay", "due") else _nm(e.get("driver")) if e["kind"] != "exp" else _nm(e.get("truck")).upper() or "Office"
     st.dataframe(pd.DataFrame([{"Date": fmt_d(e.get("date")), "Kya": fin_what(e), "Gaadi / Party / Driver": who(e), "Amount": inr(_amt(e)), "Kaise": "Driver" if e.get("by") == "driver" else e.get("mode", ""), "Note": _nm(e.get("note"))} for e in show],
                               columns=["Date", "Kya", "Gaadi / Party / Driver", "Amount", "Kaise", "Note"]), hide_index=True, use_container_width=True)
     byid = {e["id"]: e for e in show}
@@ -4835,6 +4860,336 @@ def hisab_page():
     cards(ms); show_table(tbl_emi(er), key="hs_e")
     st.caption("Baaki loan = bachi hui kist x EMI (byaj sahit), bank ka foreclosure amount alag ho sakta hai. EMI bharne par '💸 Kharcha / Payment' mein us gaadi ki EMI likhein, yahan apne aap ghat jaayegi.")
     fin_out("EMI aur Loan Report", today, [tbl_emi(er)], ms, "hs")
+
+# ---------- 📗 PARTY LEDGER: Consignor / Consignee ka khaata - daily, weekly, monthly; PDF, Excel, WhatsApp Web ----------
+# Rakam aur payment wahi hain jo Hisab Reports > Party Payment mein (fin_book), isliye dono jagah baaki ek hi aata hai.
+from urllib.parse import quote
+LIVE_URL = "https://jhansi-ahmedabad-road-lines.streamlit.app"   # Company Details mein app ka link na ho to ledger link ke liye
+LINK_DAYS = 90
+
+def ist_today():
+    """India ki aaj ki date (online server ki ghadi UTC mein hoti hai)."""
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)).date()
+
+def party_rec(name):
+    return bill_parties().get(_pkey(name)) or {}
+
+def party_mob_save(name, mob):
+    """Party ka WhatsApp number yaad rakho."""
+    p = bill_parties(); rec = dict(p.get(_pkey(name)) or {"name": _nm(name), "addr": "", "tax": "NONE"})
+    if rec.get("mob", "") != mob:
+        rec["mob"] = mob; p[_pkey(name)] = rec
+        kv_set(PARTY_KEY, json.dumps(p, ensure_ascii=False)); party_names.clear()
+
+def ledger_make(party, d1, d2, every=False, book=None):
+    """Party ka khaata. every=True: jin LR ka bhada doosri party degi wo bhi isi khaate mein."""
+    book = book or fin_book(lr_all(), fin_all())
+    me = _pkey(party); ent, other = [], 0
+    for v in book["lrs"].values():
+        r, day = v["r"], v["date"] or dt.date.min
+        roles = [t for t, k in (("Consignor", "consignor"), ("Consignee", "consignee")) if _pkey(r.get(k)) == me]
+        mine = _pkey(v["party"]) == me
+        if not mine and not roles:
+            continue
+        cr_, ce_ = _nm(r.get("consignor")), _nm(r.get("consignee"))
+        opp = f"To: {ce_}" if "Consignor" in roles and ce_ else f"From: {cr_}" if "Consignee" in roles and cr_ else "" if roles else f"{cr_} / {ce_}".strip(" /")
+        txt = " | ".join(x for x in (f"{_nm(r.get('frm'))} - {_nm(r.get('to'))}".strip(" -"), _nm(r.get("truck")).upper(), lr_goods(r), opp, f"Bill {v['bill']}" if v["bill"] else "") if x)
+        paid = r.get("ftype") == "Paid"
+        e = {"date": day, "o": 0, "no": v["no"], "txt": txt, "type": r.get("ftype", ""), "dr": 0.0, "cr": 0.0}
+        if mine or every:
+            got = v["due"] if paid else round(num(r.get("advance")), 2)
+            ent.append(dict(e, dr=v["due"]))
+            if got:
+                ent.append(dict(e, o=1, txt="Bhada mila (Paid)" if paid else "Advance mila", type="", cr=got))
+        else:
+            if d1 <= day <= d2:
+                other += 1
+            ent.append(dict(e, txt=txt + f" | Bhada {v['party']} dega"))
+    for e in book["olds"]:
+        if _pkey(e.get("party")) == me:
+            ent.append({"date": _edate(e) or dt.date.min, "o": -1, "no": "", "txt": " | ".join(x for x in ("Purana bakaya", _nm(e.get("note"))) if x), "type": "", "dr": _amt(e), "cr": 0.0})
+    for who, e, a in book["credits"]:
+        if who == me:
+            what = fin_what(e) if e.get("bill") or e.get("lrs") else ""
+            ent.append({"date": _edate(e) or dt.date.min, "o": 2, "no": "", "txt": " | ".join(x for x in ("Payment mila", what, e.get("mode"), _nm(e.get("note"))) if x), "type": "", "dr": 0.0, "cr": a})
+    ent.sort(key=lambda e: (e["date"], e["o"] if e["o"] in (-1, 2) else 0, e["no"], e["o"]))
+    opening = round(sum(e["dr"] - e["cr"] for e in ent if e["date"] < d1), 2)
+    cur = [e for e in ent if d1 <= e["date"] <= d2]; bal = opening
+    for e in cur:
+        bal = round(bal + e["dr"] - e["cr"], 2); e["bal"] = bal
+    return {"party": party, "from": d1, "to": d2, "rows": cur, "opening": opening, "closing": bal, "other": other,
+            "dr": round(sum(e["dr"] for e in cur), 2), "cr": round(sum(e["cr"] for e in cur), 2)}
+
+def drcr(x):
+    """+ = party se lena (Dr), - = party ka jama (Cr)."""
+    return f"{inr(abs(x))} {'Dr' if x > 0 else 'Cr'}" if round(x, 2) else "0.00"
+
+def led_period(L):
+    a, b = L["from"].strftime("%d-%m-%Y"), L["to"].strftime("%d-%m-%Y")
+    return a if a == b else f"{a} se {b}"
+
+def led_name(L):
+    who = re.sub(r"[^\w\- ]", "", L["party"]).strip() or "Party"
+    return f"Ledger_{who}_{led_period(L).replace(' ', '_')}".replace(" ", "_")
+
+def led_who(L):
+    r = party_rec(L["party"])
+    return " | ".join(x for x in (_nm(str(r.get("addr") or "").replace("\n", ", ")), f"Mob: {r['mob']}" if r.get("mob") else "", f"GSTIN: {r['gstin']}" if r.get("gstin") else "") if x)
+
+def ledger_pdf(L):
+    from reportlab.lib import colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from xml.sax.saxutils import escape
+    NV, SOFT, TOT = colors.Color(.30, .06, .26), colors.Color(.98, .95, .97), colors.Color(.99, .92, .96)
+    def P(s, sz=8, al=0, col=colors.black, bold=False):
+        return Paragraph(escape(str(s if s is not None else "")), ParagraphStyle("p", fontName=FB if bold else FR, fontSize=sz, leading=sz * 1.25, alignment=al, textColor=col, splitLongWords=1))
+    W = 555
+    el = [Spacer(1, 30), P(cfg("TAGLINE"), 9, 1, bold=True), P(cfg("COMPANY_ADDRESS"), 8, 1),
+          P(f"Mob: {cfg('MOBILES')}  |  GSTIN: {cfg('GSTIN')}", 8, 1), Spacer(1, 5),
+          Table([[P("PARTY LEDGER", 11, 1, colors.white, True)]], colWidths=[W], style=[("BACKGROUND", (0, 0), (-1, -1), NV), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)])]
+    who = led_who(L)
+    el.append(Table([[[P(L["party"], 10.5, 0, bold=True)] + ([P(who, 8)] if who else []), P("Period: " + led_period(L), 9, 2, bold=True)]], colWidths=[W * .62, W * .38],
+                    style=[("BOX", (0, 0), (-1, -1), .6, colors.grey), ("BACKGROUND", (0, 0), (-1, -1), SOFT), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+    el.append(Spacer(1, 5))
+    body = [[P(x, 8, 1, colors.white, True) for x in ("Date", "LR No.", "Particulars", "Type", "Debit (Rs)", "Credit (Rs)", "Balance (Rs)")]]
+    body.append([P("")] * 2 + [P("Opening Balance", bold=True)] + [P("")] * 3 + [P(drcr(L["opening"]), al=2, bold=True)])
+    for e in L["rows"]:
+        body.append([P(e["date"].strftime("%d-%m-%Y"), al=1), P(e["no"], al=1), P(e["txt"]), P(e["type"], al=1),
+                     P(inr(e["dr"]) if e["dr"] else "", al=2), P(inr(e["cr"]) if e["cr"] else "", al=2), P(drcr(e["bal"]), al=2)])
+    body.append([P("")] * 2 + [P("Total", bold=True), P(""), P(inr(L["dr"]), al=2, bold=True), P(inr(L["cr"]), al=2, bold=True), P("")])
+    body.append([P("")] * 2 + [P("Closing Balance", 9, bold=True)] + [P("")] * 3 + [P(drcr(L["closing"]), 9, 2, bold=True)])
+    el.append(Table(body, colWidths=[56, 52, 191, 38, 68, 68, 82], repeatRows=1, style=TableStyle([
+        ("GRID", (0, 0), (-1, -1), .5, colors.grey), ("BACKGROUND", (0, 0), (-1, 0), NV), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("BACKGROUND", (0, 1), (-1, 1), SOFT), ("BACKGROUND", (0, -2), (-1, -1), TOT),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3), ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)])))
+    el += [Spacer(1, 6), P("Dr = party se lena hai, Cr = party ka jama hai.", 7.5)]
+    bank = [f"{k}: {v}" for k, v in (("Bank", cfg("BANK_NAME")), ("A/c", cfg("BANK_AC")), ("IFSC", cfg("BANK_IFSC"))) if v]
+    if bank and L["closing"] > 0:
+        el += [Spacer(1, 4), P("Payment ke liye - " + ", ".join(bank), 9, bold=True)]
+    el += [Spacer(1, 30), P("For " + cfg("COMPANY_NAME"), 9, 2, bold=True)]
+    buf = io.BytesIO()
+    def foot(c, doc):
+        c.setFont(FR, 7.5); c.drawString(20, 14, comp_full()); c.drawRightString(575, 14, f"Page {doc.page}")
+    def first(c, doc):
+        draw_name(c, 298 - 200, 822, 400); foot(c, doc)
+    SimpleDocTemplate(buf, pagesize=(595, 842), leftMargin=14, rightMargin=14, topMargin=20, bottomMargin=28, title="Party Ledger", author=comp_full()).build(el, onFirstPage=first, onLaterPages=foot)
+    return buf.getvalue()
+
+def ledger_xlsx(L):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    thin = Side(style="thin", color="9E9E9E"); bx = Border(left=thin, right=thin, top=thin, bottom=thin)
+    F = lambda **k: Font(name="Arial", **k)
+    fill = lambda c: PatternFill("solid", fgColor=c)
+    wb = Workbook(); ws = wb.active; ws.title = "Party Ledger"
+    for r, (t, sz, col, bg, h) in enumerate(((comp_full(), 16, "D6138B", None, 26), (cfg("COMPANY_ADDRESS"), 9.5, "333333", None, 18), ("PARTY LEDGER", 12.5, "FFFFFF", "4D0F42", 22),
+                                             (f"{L['party']}     |     Period: {led_period(L)}", 11, "000000", "FAF2F7", 22), (led_who(L), 9.5, "333333", None, 18)), 1):
+        ws.merge_cells(f"A{r}:G{r}"); x = ws.cell(r, 1, t); x.data_type = "s"; x.font = F(size=sz, bold=r not in (2, 5), color=col)
+        x.alignment = Alignment(horizontal="center", vertical="center"); ws.row_dimensions[r].height = h
+        if bg:
+            x.fill = fill(bg)
+    for i, (t, w) in enumerate((("Date", 13), ("LR No.", 13), ("Particulars", 58), ("Type", 10), ("Debit (Rs)", 15), ("Credit (Rs)", 15), ("Balance (Rs)", 17)), 1):
+        x = ws.cell(7, i, t); x.font = F(size=10, bold=True, color="FFFFFF"); x.fill = fill("D6138B"); x.border = bx
+        x.alignment = Alignment(horizontal="center", vertical="center"); ws.column_dimensions["ABCDEFG"[i - 1]].width = w
+    out = [(None, "", "Opening Balance", "", None, None, L["opening"])]
+    for k, e in enumerate(L["rows"]):
+        r = 9 + k
+        out.append((e["date"], e["no"], e["txt"], e["type"], e["dr"] or None, e["cr"] or None, f"=G{r - 1}+N(E{r})-N(F{r})"))
+    last = 8 + len(L["rows"])
+    out.append((None, "", "Total", "", f"=SUM(E8:E{last})", f"=SUM(F8:F{last})", None))
+    out.append((None, "", "Closing Balance", "", None, None, f"=G{last}"))
+    for k, vals in enumerate(out):
+        r = 8 + k; bold = k == 0 or k >= len(out) - 2
+        for i, v in enumerate(vals, 1):
+            x = ws.cell(r, i, v); x.font = F(size=10, bold=bold); x.border = bx
+            if i in (2, 3, 4) and v:
+                x.data_type = "s"
+            x.alignment = Alignment(vertical="center", wrap_text=i == 3, horizontal="center" if i in (1, 2, 4) else None)
+            if i == 1:
+                x.number_format = "dd-mm-yyyy"
+            if i in (5, 6):
+                x.number_format = "#,##0.00"
+            if i == 7:
+                x.number_format = '#,##0.00" Dr";#,##0.00" Cr";0.00'
+            if bold:
+                x.fill = fill("FAF2F7" if k == 0 else "FCE9F3")
+        _xl_wrap_row(ws, r, [(3, 58)])
+    ws.cell(9 + len(out), 1, "Dr = party se lena hai, Cr = party ka jama hai.").font = F(size=9, color="666666")
+    ws.freeze_panes = "A8"; ws.sheet_view.showGridLines = False
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4; ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True; ws.print_title_rows = "7:7"
+    buf = io.BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+# ---- ledger ka signed link (party bina password sirf apna yahi khaata dekh sakti hai) ----
+def _led_secret():
+    k = str(S.get("QR_SECRET") or "") or str(S.get("SUPABASE_KEY") or "")
+    if not k:
+        raise RuntimeError("secret nahi hai")
+    return k.encode()
+
+def _led_sig(tok):
+    return base64.urlsafe_b64encode(hmac.new(_led_secret() + b"/ledger/" + TABLE.encode() + b"/", tok.encode(), hashlib.sha256).digest()[:15]).decode()
+
+def ledger_link(L, every):
+    if not _sb():
+        return ""   # laptop ka data internet par nahi hota
+    base = str(cfg("APP_URL")).strip().rstrip("/") or LIVE_URL
+    base = base if base.startswith("http") else "https://" + base
+    exp = ist_today() + dt.timedelta(days=LINK_DAYS)
+    tok = base64.urlsafe_b64encode(json.dumps([L["party"], str(L["from"]), str(L["to"]), int(every), str(exp)], ensure_ascii=False).encode()).decode().rstrip("=")
+    return f"{base}/?lg={tok}&s={_led_sig(tok)}"
+
+def ledger_from_link(tok, sig):
+    """Sahi aur chalu link ho to ledger, warna None."""
+    if not hmac.compare_digest(str(sig).encode(), _led_sig(str(tok)).encode()):
+        return None
+    party, a, b, every, exp = json.loads(base64.urlsafe_b64decode(tok + "=" * (-len(tok) % 4)))
+    if ist_today() > dt.date.fromisoformat(exp):
+        return None
+    return ledger_make(party, dt.date.fromisoformat(a), dt.date.fromisoformat(b), bool(every))
+
+def ledger_table(L):
+    t = [{"Date": "", "LR No.": "", "Particulars": "Opening Balance", "Type": "", "Debit": "", "Credit": "", "Balance": drcr(L["opening"])}]
+    t += [{"Date": e["date"].strftime("%d-%m-%Y"), "LR No.": e["no"], "Particulars": e["txt"], "Type": e["type"], "Debit": inr(e["dr"]) if e["dr"] else "",
+           "Credit": inr(e["cr"]) if e["cr"] else "", "Balance": drcr(e["bal"])} for e in L["rows"]]
+    t.append({"Date": "", "LR No.": "", "Particulars": "Closing Balance", "Type": "", "Debit": inr(L["dr"]), "Credit": inr(L["cr"]), "Balance": drcr(L["closing"])})
+    st.dataframe(pd.DataFrame(t), hide_index=True, use_container_width=True)
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+def wa_phone(raw):
+    """'98765 43210 / 91...' mein se pehla sahi number, 91 ke saath; na mile to khaali."""
+    for part in re.split(r"[,/;]| {2,}", str(raw or "")):
+        n = re.sub(r"\D", "", part).lstrip("0")
+        if len(n) == 10:
+            return "91" + n
+        if 11 <= len(n) <= 15:
+            return n
+    return ""
+
+def wa_file_button(pdf, xls, name, url):
+    """Ek click: PDF + Excel download, aur party ki WhatsApp Web chat khulti hai (file 📎 se lagani hoti hai)."""
+    import streamlit.components.v1 as components
+    j = lambda x: json.dumps(x).replace("<", "\\u003c")
+    files = [[name + ".pdf", "application/pdf", base64.b64encode(pdf).decode()], [name + ".xlsx", XLSX_MIME, base64.b64encode(xls).decode()]]
+    components.html(f"""<style>body{{margin:0;font-family:"Source Sans Pro",sans-serif}}
+button{{width:100%;height:42px;border-radius:8px;border:1px solid #4D0F42;background:#fff;font-size:15px;cursor:pointer;color:#4D0F42}}</style>
+<button id="b">📎 PDF + Excel download karke WhatsApp Web kholein</button>
+<script>const F = {j(files)}, U = {j(url)};
+document.getElementById("b").onclick = function () {{
+  window.open(U, "_blank");
+  F.forEach(function (f, n) {{ setTimeout(function () {{
+    const s = atob(f[2]), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i);
+    const l = document.createElement("a"); l.href = URL.createObjectURL(new Blob([a], {{type: f[1]}})); l.download = f[0];
+    document.body.appendChild(l); l.click(); l.remove(); }}, n * 700); }});
+}};</script>""", height=46)
+
+def _led_mob_cb(party):
+    ph = wa_phone(st.session_state.get("ld_mob"))
+    if ph:
+        try:
+            party_mob_save(party, ph[2:] if ph.startswith("91") and len(ph) == 12 else ph)
+        except Exception:
+            pass   # yaad na rahe to bhi bhejna chalta rahe
+
+def _led_pay_cb(party, kind):
+    """Kharcha / Payment page isi party ke saath kholo."""
+    ss = st.session_state
+    ss["fin_edit"] = None; ss["fin_gen"] = ss.get("fin_gen", 0) + 1
+    ss["fin_kind"] = kind; ss["page"] = "💸 Kharcha / Payment"
+    ss[f"fx{ss['fin_gen']}_party"] = party
+
+def ledger_page():
+    ss = st.session_state
+    st.subheader("📗 Party Ledger")
+    got_ = _fin_load()
+    if not got_:
+        return
+    book = fin_book(got_[0], got_[1])
+    role = st.radio("Kiska ledger?", ["Consignor", "Consignee", "Bill wali party", "Sabhi"], horizontal=True, key="ld_role")
+    names = {}
+    if role in ("Consignor", "Consignee"):
+        for v in book["lrs"].values():
+            nm = _nm(v["r"].get(role.lower()))
+            if nm:
+                names.setdefault(_pkey(nm), book["names"].get(_pkey(nm), nm))
+    elif role == "Bill wali party":
+        names = {_pkey(v["party"]): v["party"] for v in book["lrs"].values() if v["bill"]}
+    else:
+        names = dict(book["names"])
+    names = {k: n for k, n in names.items() if not n.startswith("(")}
+    if not names:
+        st.info("Abhi is tarah ki koi party kisi saved LR mein nahi hai."); return
+    if ss.get("ld_party") not in [None] + list(names):
+        ss["ld_party"] = None
+    pk = st.selectbox("Party chunein", sorted(names, key=lambda x: names[x].lower()), index=None, key="ld_party", format_func=names.get, placeholder="Naam type karke dhoondhein")
+    today = ist_today()
+    mode = st.radio("Kis samay ka?", ["Daily", "Weekly", "Monthly", "Apni dates"], index=2, horizontal=True, key="ld_mode")
+    if mode == "Daily":
+        d1 = d2 = st.date_input("Date", value=today, format="DD-MM-YYYY", key="ld_day")
+    elif mode == "Weekly":
+        mon = today - dt.timedelta(days=today.weekday())
+        d1 = st.selectbox("Hafta (Somvaar se Ravivaar)", [mon - dt.timedelta(weeks=i) for i in range(53)], key="ld_week",
+                          format_func=lambda x: f"{x.strftime('%d-%m-%Y')} se {(x + dt.timedelta(days=6)).strftime('%d-%m-%Y')}")
+        d2 = d1 + dt.timedelta(days=6)
+    elif mode == "Monthly":
+        ms = _months(dt.date(today.year - 2, today.month, 1), today)[::-1]
+        d1 = st.selectbox("Mahina", ms, key="ld_month", format_func=lambda x: x.strftime("%B %Y"))
+        d2 = (d1 + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
+    else:
+        a, b = st.columns(2)
+        d1 = a.date_input("Kab se", value=today.replace(day=1), format="DD-MM-YYYY", key="ld_from")
+        d2 = b.date_input("Kab tak", value=today, format="DD-MM-YYYY", key="ld_to")
+        if d2 < d1:
+            st.error("'Kab tak' ki date 'Kab se' ke baad honi chahiye."); return
+    if not pk:
+        return
+    party = names[pk]
+    every = st.checkbox("Jin LR ka bhada doosri party degi, wo bhi isi party ke khaate mein jodein", key="ld_every",
+                        help="Bill bana ho to bhada bill wali party ka. Warna To Pay = Consignee, Paid aur TBB = Consignor.")
+    L = ledger_make(party, d1, d2, every, book)
+    m = st.columns(4)
+    for col_, t, v in zip(m, ("Opening", "Debit", "Credit", "Closing"), (drcr(L["opening"]), inr(L["dr"]), inr(L["cr"]), drcr(L["closing"]))):
+        col_.caption(t); col_.markdown(f"**₹ {v}**")
+    if L["other"]:
+        st.info(f"{L['other']} LR ka bhada doosri party degi - wo list mein hain par is khaate ki rakam mein nahi judi.")
+    ledger_table(L)
+    pdf, xls, name = ledger_pdf(L), ledger_xlsx(L), led_name(L)
+    a, b, c = st.columns(3)
+    a.download_button("📄 PDF", pdf, file_name=name + ".pdf", mime="application/pdf", type="primary", use_container_width=True)
+    b.download_button("📥 Excel", xls, file_name=name + ".xlsx", mime=XLSX_MIME, use_container_width=True)
+    with c:
+        print_button(pdf, "🖨️ Print", "pledger")
+
+    st.markdown("#### 📲 WhatsApp par bhejein")
+    mob = party_rec(party).get("mob") or ""
+    if ss.get("ld_mob_for") != pk or "ld_mob" not in ss:
+        ss["ld_mob"], ss["ld_mob_for"] = mob, pk
+    ph = wa_phone(st.text_input("Party ka WhatsApp number", key="ld_mob", placeholder="9876543210", on_change=_led_mob_cb, args=(party,),
+                                help="Ek baar daalne par is party ke liye yaad rehta hai."))
+    if not ph:
+        st.warning("Sahi WhatsApp number daalein (10 ank).")
+    else:
+        msg = "\n".join([f"Namaste {party},", "", f"{cfg('COMPANY_NAME')} - aapka ledger", f"Period: {led_period(L)}", f"Opening: Rs {drcr(L['opening'])}",
+                         f"Debit: Rs {inr(L['dr'])}", f"Credit: Rs {inr(L['cr'])}", f"*Closing Balance: Rs {drcr(L['closing'])}*"])
+        link = ledger_link(L, every)
+        url = lambda t: f"https://web.whatsapp.com/send?phone={ph}&text={quote(t)}"
+        if link:
+            full = msg + f"\n\nPDF aur Excel yahan se download karein:\n{link}"
+            a, b = st.columns(2)
+            a.link_button("💻 WhatsApp Web par bhejein", url(full), type="primary", use_container_width=True)
+            b.link_button("📱 Mobile WhatsApp se bhejein", f"https://wa.me/{ph}?text={quote(full)}", use_container_width=True)
+            st.caption(f"Party ki chat message ke saath khulegi, bas Send dabayein. Party link se PDF aur Excel dono download kar legi (link {LINK_DAYS} din chalega, sirf isi ledger ka).")
+        wa_file_button(pdf, xls, name, url(msg))
+        st.caption("File khud lagani ho to: ye button dono file download karke chat kholta hai. Phir WhatsApp mein 📎 > Document se file chunein, ya Downloads se kheench kar chat mein chhod dein.")
+
+    st.markdown("#### 💰 Payment ki entry")
+    a, b = st.columns(2)
+    a.button("💸 Is party ka payment likhein", use_container_width=True, on_click=_led_pay_cb, args=(party, "pay"))
+    b.button("📜 Purana bakaya likhein", use_container_width=True, on_click=_led_pay_cb, args=(party, "due"), help="Software shuru karne se pehle ka baaki")
+    st.caption("LR ka Advance / Paid khaate mein apne aap aata hai, use dobara na likhein.")
 
 # ---------- 💾 Backup / Restore (saara data ek file mein; password kabhi file mein nahi jaata) ----------
 _BK_SKIP_KEYS = {PW_ROW, "APP_PASSWORD_HASH"}
@@ -5137,6 +5492,22 @@ if "lr" in st.query_params:
         st.error("Ye LR link sahi nahi hai ya badal diya gaya hai. Nayi QR scan karein.")
     st.stop()
 
+if "lg" in st.query_params:   # party ko bheja gaya ledger link
+    try:
+        _L = ledger_from_link(str(st.query_params["lg"]), st.query_params.get("s", ""))
+    except Exception:
+        _L = None
+    if _L:
+        st.title("📗 " + cfg("COMPANY_NAME")); st.subheader(_L["party"])
+        st.write(f"Period: {led_period(_L)}  |  **Closing Balance: Rs {drcr(_L['closing'])}**")
+        ledger_table(_L)
+        _c1, _c2 = st.columns(2)
+        _c1.download_button("📄 PDF download karein", ledger_pdf(_L), file_name=led_name(_L) + ".pdf", mime="application/pdf", type="primary", use_container_width=True)
+        _c2.download_button("📥 Excel download karein", ledger_xlsx(_L), file_name=led_name(_L) + ".xlsx", mime=XLSX_MIME, use_container_width=True)
+    else:
+        st.error("Ye ledger link sahi nahi hai ya purana ho gaya hai. Naya link mangwa lein.")
+    st.stop()
+
 # ---------- Bill QR viewer: QR scan karne par bill khulta hai ----------
 if "bill" in st.query_params:
     try:
@@ -5173,7 +5544,7 @@ login_gate()
 init()   # yahan, taaki saare helper functions pehle ban chuke hon (warna agla LR number galat aata tha)
 st.title("🎤 बोलकर या फॉर्म भरकर LR बनाएं")
 st.caption(comp_full())
-MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "📈 Dashboard", "💸 Kharcha / Payment", "💰 Hisab Reports", "🚚 Meri Gaadiyan / EMI", "Company Details", "💾 Backup", "🔐 Password"]
+MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📗 Party Ledger", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "📈 Dashboard", "💸 Kharcha / Payment", "💰 Hisab Reports", "🚚 Meri Gaadiyan / EMI", "Company Details", "💾 Backup", "🔐 Password"]
 if st.session_state.get("_open_bill_next"):
     open_bill_cb(st.session_state.pop("_open_bill_next"))
 page = st.radio("Menu", MENU, horizontal=True, key="page", label_visibility="collapsed")
@@ -5211,6 +5582,9 @@ if page == "🗂️ Saved Bills":
 
 if page == "🏢 Parties":
     parties_page()
+
+if page == "📗 Party Ledger":
+    ledger_page()
 
 if page == "📒 LR Register":
     register_page()

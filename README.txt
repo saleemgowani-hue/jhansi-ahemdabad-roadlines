@@ -30,6 +30,12 @@ TRUCK REPORT
 - Menu > Truck Report. Truck number chunein: us gaadi mein lade saare LR dikhenge. PDF, Excel aur Print teeno hain.
 - Driver ko deni ho to "Bhada / amount" ka tick hata dein.
 
+PARTY LEDGER
+- Menu > Party Ledger: Consignor, Consignee ya bill wali party chunein, phir Daily / Weekly / Monthly / Apni dates. PDF, Excel, Print.
+- "WhatsApp Web par bhejein": message ke saath link jaata hai, party usse PDF aur Excel download karti hai (90 din). Laptop version mein file download hoti hai, WhatsApp mein khud lagani hoti hai.
+- Party ka WhatsApp number ek baar daalein (yahan ya Parties page par), phir yaad rehta hai.
+- Party ka payment aur purana bakaya Kharcha / Payment page par likhein. Ledger aur Hisab Reports > Party Payment ka baaki hamesha ek hi rehta hai.
+
 HISAB (kharcha, profit, EMI)
 - Sabse pehle Menu > Meri Gaadiyan / EMI: apni saari gaadiyon ke number ek saath jodein. Loan ho to EMI, kul kist, pehli EMI ki date aur pehle bhari kist bharein.
 - Kharcha / Payment: gaadi aur trip chunkar Diesel, Toll, Salary, EMI waghera ek saath bharein. Party ka payment aur driver ka advance bhi yahin likhein.
