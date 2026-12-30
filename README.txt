@@ -44,6 +44,11 @@ HISAB (kharcha, profit, EMI)
 - Dashboard: sabhi gaadiyan ek saath. Hisab Reports: Truck Wise, Monthly Profit & Loss, Trip Wise, Party Payment, Driver Advance, EMI / Loan (PDF, Excel, Print).
 - Backup ki Excel aur JSON dono mein ye saara hisab aata hai.
 
+LETTERHEAD
+- Menu > Letterhead: Ref, Date, Kisko, Subject aur matter type karein (Hindi / English), phir PDF ya Print. Lamba letter agle page par bhi letterhead par aata hai.
+- Shabd mota karna ho to **shabd** likhein. Saved letter baad mein kholkar badal sakte hain, ya "Copy se naya" banayein.
+- letterhead.jpg file app.py ke saath rehni chahiye.
+
 BAAKI
 - Saved LR / Saved Bills: list mein line par click karein, phir Edit, PDF ya Print.
 - Delete: Saved LR / Saved Bills mein chunkar neeche "delete karein" kholein, tick karein, phir Delete. Bill mein juda LR

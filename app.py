@@ -5123,7 +5123,7 @@ def backup_make():
                                     "updated": r.get("updated") or r.get("created") or ""})
     with db() as c:   # Company Details aur baaki settings (laptop) waghera
         for k, v in c.execute("select k, v from settings"):
-            if sb and k.startswith((FIN_PRE, FLEET_KEY)):
+            if sb and k.startswith((FIN_PRE, FLEET_KEY, LTR_PRE)):
                 continue   # online ho to hisab upar aa chuka; laptop ki purani copy se hati hui entry wapas na aaye
             if k not in _BK_SKIP_KEYS:
                 out["settings"][k] = v
@@ -6245,11 +6245,170 @@ def rep_center():
     st.caption("Party Ledger '📗 Party Ledger' mein, aur Truck Wise / Monthly Profit & Loss / Trip / Driver / EMI report '💰 Hisab Reports' mein PDF + Excel ke saath hain.")
     R[w]()
 
-MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "🏢 Parties", "📗 Party Ledger", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "📈 Dashboard", "💸 Kharcha / Payment", "💰 Hisab Reports", "🚚 Meri Gaadiyan / EMI", "Company Details", "💾 Backup", "🔐 Password"]
+# ---------- 📝 LETTERHEAD: company ke letterhead par type karke PDF / print ----------
+LTR_PRE = "__LTR__"      # har letter apni alag row mein
+LTR_IMG = os.path.join(_HERE, "letterhead.jpg")
+
+def _ltr_parse(pairs):
+    out = []
+    for k, v in pairs:
+        if str(k).startswith(LTR_PRE):
+            try:
+                e = json.loads(v)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(e, dict):
+                e["id"] = str(k)[len(LTR_PRE):]; out.append(e)
+    return sorted(out, key=lambda e: (str(e.get("date")), str(e.get("at"))), reverse=True)
+
+def ltr_all():
+    sb = _sb()
+    if sb:
+        return _ltr_parse((x["lr_no"], x["data"]) for x in _sb_rows(sb))
+    with db() as c:
+        return _ltr_parse(c.execute("select k, v from settings where substr(k,1,?)=?", (len(LTR_PRE), LTR_PRE)).fetchall())
+
+def _ltr_html(t):
+    """Jaisa type kiya waisa: line, khaali line aur shuru ki jagah bani rahe. **shabd** = bold."""
+    from html import escape
+    out = []
+    for ln in str(t or "").replace("\r", "").replace("\t", "    ").split("\n"):
+        ln = escape(ln).replace("  ", "&#160;&#160;")
+        out.append(f"<p>{re.sub(r'[*][*](.+?)[*][*]', r'<b>\1</b>', ln) or '&#160;'}</p>")
+    return "".join(out)
+
+def letter_pdf(e):
+    """Letterhead par letter. Matter lamba ho to agla page bhi letterhead par. Hindi / English dono."""
+    import pymupdf
+    from html import escape
+    sz = int(e.get("size") or 12); A4_ = pymupdf.paper_rect("a4"); k = A4_.width / 1131
+    css = f"* {{font-family: sans-serif; font-size: {sz}px; line-height: 1.45;}} p {{margin: 0;}} .j p {{text-align: justify;}} .s {{text-align: center; font-weight: bold; text-decoration: underline;}}"
+    h = ""
+    if _nm(e.get("to")):
+        h += _ltr_html(str(e["to"]).strip("\n")) + "<p>&#160;</p>"
+    if _nm(e.get("subject")):
+        h += f'<p class="s">{escape(_nm(e["subject"]))}</p><p>&#160;</p>'
+    h += f'<div class="{"j" if e.get("justify") else ""}">{_ltr_html(str(e.get("body") or "").rstrip())}</div>'
+    box = pymupdf.Rect(48, 188, 548, 800); buf = io.BytesIO()
+    story = pymupdf.Story(h, user_css=css); wr = pymupdf.DocumentWriter(buf); more, end = 1, box.y0
+    while more:
+        dev = wr.begin_page(A4_); more, fill = story.place(box); end = fill[3]
+        story.draw(dev); wr.end_page()
+    wr.close()
+    doc = pymupdf.open("pdf", buf.getvalue())
+    if e.get("sign"):
+        if end + 96 > box.y1:
+            doc.new_page(width=A4_.width, height=A4_.height); end = box.y0
+        pg, y = doc[-1], end + 16
+        lab = lambda r, t: pg.insert_htmlbox(r, f'<p style="font-family:sans-serif;font-size:11px;text-align:center;margin:0">{t}</p>')
+        lab(pymupdf.Rect(338, y, 548, y + 18), f"<b>For {escape(comp_full())}</b>")
+        if os.path.exists(SIGN):
+            pg.insert_image(pymupdf.Rect(368, y + 18, 518, y + 60), filename=SIGN)
+        lab(pymupdf.Rect(338, y + 62, 548, y + 80), "Authorised Signatory")
+    xref, n = 0, doc.page_count
+    dd = _edate(e)
+    for i, pg in enumerate(doc):
+        small = lambda r, t, al="left": pg.insert_htmlbox(r, f'<p style="font-family:sans-serif;font-size:11px;text-align:{al};margin:0;white-space:nowrap">{t}</p>')
+        if dd:
+            pg.draw_rect(pymupdf.Rect(922 * k, 296 * k, 1092 * k, 326 * k), color=None, fill=(1, 1, 1))
+            small(pymupdf.Rect(927 * k, 157, 1102 * k, 173), "<b>" + dd.strftime("%d-%m-%Y") + "</b>")
+        if _nm(e.get("ref")):
+            small(pymupdf.Rect(96 * k, 157, 440, 173), "<b>" + escape(_nm(e["ref"])) + "</b>")
+        if n > 1:
+            small(pymupdf.Rect(400, 812, 548, 828), f"Page {i + 1} / {n}", "right")
+        xref = pg.insert_image(A4_, xref=xref, overlay=False) if xref else pg.insert_image(A4_, filename=LTR_IMG, overlay=False)
+    doc.subset_fonts()
+    return doc.tobytes(garbage=3, deflate=True)
+
+def _ltr_load(e=None, copy=False):
+    """Letter form mein kholo (e na ho to naya khaali)"""
+    ss = st.session_state; e = e or {}
+    ss["lt_id"] = None if copy else e.get("id")
+    ss["lt_ref"], ss["lt_to"], ss["lt_subject"], ss["lt_body"] = (str(e.get(x) or "") for x in ("ref", "to", "subject", "body"))
+    ss["lt_date"] = dt.date.today() if copy or not e else _edate(e)
+    ss["lt_size"] = int(e.get("size") or 12); ss["lt_justify"] = bool(e.get("justify")); ss["lt_sign"] = bool(e.get("sign", True))
+
+def _ltr_keep(e):
+    """Doosre page par jaakar lautein to bhi type kiya hua rahe"""
+    st.session_state["_lt_keep"] = e
+
+def letter_page():
+    ss = st.session_state
+    st.subheader("📝 Letterhead")
+    st.caption("Jo type karenge wahi company ke letterhead par chhapega. Hindi ya English, dono chalega.")
+    if not os.path.exists(LTR_IMG):
+        st.error("letterhead.jpg file nahi mili. GitHub / folder mein app.py ke saath rakhein."); return
+    try:
+        old = ltr_all()
+    except Exception as e:
+        st.error(f"Saved letter nahi mil paye: {e}"); old = []
+    if "lt_body" not in ss:
+        k = ss.get("_lt_keep") or {}
+        _ltr_load(k)
+    if ss.get("lt_id") and ss["lt_id"] not in [x["id"] for x in old]:
+        ss["lt_id"] = None       # khula letter delete ho chuka hai
+    if ss.get("lt_msg"):
+        st.success(ss.pop("lt_msg"))
+    if ss["lt_id"]:
+        st.info("✏️ Saved letter khula hai. Save karne par yahi letter badlega.")
+    c1, c2 = st.columns(2)
+    c1.text_input("Ref.", key="lt_ref", placeholder="jaise JARL/2026/15 (zaroori nahi)")
+    c2.date_input("Date", key="lt_date", format="DD-MM-YYYY")
+    st.text_area("Kisko (To)", key="lt_to", height=110, placeholder="To,\nThe Manager,\nABC Company, Jhansi")
+    st.text_input("Subject", key="lt_subject", placeholder="jaise Subject: Regarding pending payment")
+    st.text_area("Letter ka matter", key="lt_body", height=340, placeholder="Yahan type karein. Nayi line ke liye Enter dabayein.",
+                 help="Kisi shabd ko mota karna ho to uske dono taraf ** lagayein, jaise **10,000**")
+    s1, s2 = st.columns(2)
+    s1.selectbox("Akshar ka size", [10, 11, 12, 13, 14, 16, 18], key="lt_size")
+    s2.checkbox("✍️ Digital signature lagayein", key="lt_sign"); s2.checkbox("Dono kinaare barabar (justify)", key="lt_justify")
+    e = {"id": ss["lt_id"], "date": str(ss["lt_date"] or ""), **{x: ss["lt_" + x] for x in ("ref", "to", "subject", "body", "size", "sign", "justify")}}
+    _ltr_keep(e)
+    try:
+        pdf = letter_pdf(e)
+    except Exception as x:
+        st.error(f"Letter nahi bana: {x}"); pdf = None
+    if pdf:
+        with st.expander("👁️ Preview", expanded=True):
+            import pymupdf
+            for pg in pymupdf.open("pdf", pdf):
+                st.image(pg.get_pixmap(dpi=110).tobytes("png"), use_container_width=True)
+        b1, b2, b3 = st.columns(3)
+        fn = re.sub(r"[^A-Za-z0-9]+", "_", f"Letter {e['ref'] or e['subject']} {_dmy(ss['lt_date'])}").strip("_") + ".pdf"
+        if b1.button("💾 Save", type="primary", use_container_width=True, key="lt_save"):
+            if not any(_nm(e[x]) for x in ("to", "subject", "body")):
+                st.error("Letter khaali hai, pehle kuch type karein.")
+            else:
+                e["id"] = e["id"] or uuid.uuid4().hex[:16]; e["at"] = dt.datetime.now().isoformat(timespec="seconds")
+                try:
+                    _fin_put([(LTR_PRE + e["id"], json.dumps(e, ensure_ascii=False))])
+                except Exception as x:
+                    st.error(f"Save nahi hua: {x}")
+                else:
+                    ss["lt_id"] = e["id"]; ss["lt_msg"] = "Letter save ho gaya."; st.rerun()
+        b2.download_button("📄 PDF", pdf, file_name=fn, mime="application/pdf", use_container_width=True, key="lt_pdf")
+        with b3:
+            print_button(pdf, "🖨️ Print", "ltp")
+    st.button("➕ Naya letter", key="lt_new", use_container_width=True, on_click=_ltr_load)
+    st.divider()
+    st.markdown("**Saved letters**")
+    if not old:
+        st.caption("Abhi koi letter save nahi hua."); return
+    byid = {x["id"]: x for x in old}
+    first = lambda x: next((ln.strip() for ln in str(x or "").split("\n") if ln.strip() and _pkey(ln).strip(" ,") not in ("TO", "SEVA MEIN", "सेवा में")), "")
+    name = lambda x: " | ".join(y for y in (fmt_d(x.get("date")), _nm(x.get("ref")), first(x.get("to"))[:40], _nm(x.get("subject"))[:50] or first(x.get("body"))[:50]) if y)
+    p = st.selectbox("Letter chunein", list(byid), index=None, placeholder="Type karke dhoondhein", key=f"lt_pick_{ss.get('_tbl_gen', 0)}", format_func=lambda i: name(byid[i]) if i in byid else str(i))
+    if p in byid:
+        x = byid[p]; a, b, c = st.columns(3)
+        a.button("✏️ Kholein / badlein", key="lt_open", use_container_width=True, on_click=_ltr_load, args=(x,))
+        b.button("📋 Copy se naya", key="lt_copy", use_container_width=True, on_click=_ltr_load, args=(x, True))
+        with c:
+            delete_ui("kv", (LTR_PRE + p, "Letter delete ho gaya."), "Letter")
+
+MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "📝 Letterhead", "🏢 Parties", "📗 Party Ledger", "📒 LR Register", "🚛 Truck Report", "📊 Reports", "📈 Dashboard", "💸 Kharcha / Payment", "💰 Hisab Reports", "🚚 Meri Gaadiyan / EMI", "Company Details", "💾 Backup", "🔐 Password"]
 if st.session_state.get("_open_bill_next"):
     open_bill_cb(st.session_state.pop("_open_bill_next"))
 page = st.radio("Menu", MENU, horizontal=True, key="page", label_visibility="collapsed")
-if page not in ("Naya LR", "🧾 Bill", "Company Details", "💾 Backup", "🔐 Password", "🚚 Challan", "Subscription"):   # list wale page chaude, taaki Edit / Delete dikhe
+if page not in ("Naya LR", "🧾 Bill", "📝 Letterhead", "Company Details", "💾 Backup", "🔐 Password", "🚚 Challan", "Subscription"):   # list wale page chaude, taaki Edit / Delete dikhe
     st.markdown("<style>[data-testid='stMainBlockContainer'], .block-container {max-width: 1500px !important;}</style>", unsafe_allow_html=True)
 if page != "📒 LR Register":
     st.session_state["rg_edit"] = None      # adhura badlav agli nayi entry par na lage
@@ -6300,6 +6459,9 @@ if page == "🚛 Truck Report":
 
 if page == "📊 Reports":
     rep_center()
+
+if page == "📝 Letterhead":
+    letter_page()
 
 if page == "📈 Dashboard":
     dashboard_page()
