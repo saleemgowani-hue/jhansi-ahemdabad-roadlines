@@ -186,6 +186,11 @@ def lr_all():
 def _norm_no(no):
     return str(no or "").strip().upper()
 
+def lr_serial(rows):
+    """LR number ke kram mein, sabse bada number upar (99 ke baad 100). Edit karne se LR apni jagah se nahi hilta."""
+    key = lambda r: [int(x) if i % 2 else x for i, x in enumerate(re.split(r"([0-9]+)", _norm_no(r["lr_no"])))]
+    return sorted(rows, key=key, reverse=True)
+
 def lr_exists(no):
     n = _norm_no(no)
     return bool(n) and any(_norm_no(x["lr_no"]) == n for x in lr_all())
@@ -3020,12 +3025,13 @@ def bill_page():
         st.error(f"Saved LR nahi mil paye: {e}"); return
     if not rows:
         st.info("Pehle LR save karein, phir uska bill yahan banega."); return
-    nos = [r["lr_no"] for r in rows]
+    last = rows[0]["lr_no"]      # pehli baar wahi LR khule jo abhi-abhi save hua
+    rows = lr_serial(rows); nos = [r["lr_no"] for r in rows]
     want = ss.get("bill_lr")
     if want in nos:
         ss["b_pick"] = want; ss["bill_lr"] = None
     if ss.get("b_pick") not in nos:
-        ss["b_pick"] = nos[0]
+        ss["b_pick"] = last
     byno = {r["lr_no"]: r for r in rows}
     st.selectbox("Kis LR ka bill?", nos, key="b_pick",
                  format_func=lambda n: f"{n} | {byno[n]['consignor']} → {byno[n]['consignee']} | Rs {lr_money(byno[n])[2]:g}"
@@ -6603,7 +6609,7 @@ if page == "Naya LR":
 if page == "Saved LR":
     st.caption("Storage: " + storage_mode())
     try:
-        rows = lr_all()
+        rows = lr_serial(lr_all())
     except Exception as e:
         rows = []
         st.error(f"Saved LR nahi mil paye: {e}")
